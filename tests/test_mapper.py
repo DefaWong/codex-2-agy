@@ -584,7 +584,7 @@ class TestMapper(unittest.TestCase):
             self.assertEqual(mapped.assets[0].data, full_res_bytes)
 
     def test_inline_subagent_renders_markdown_card_and_archives_transcript(self) -> None:
-        """Default inline subagent mode emits Markdown card + brain/subagents/*.md with zero dangling AgentRef."""
+        """Inline subagent mode emits Markdown card + brain/subagents/*.md with zero dangling AgentRef."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             agy_paths = AgyPaths.custom(root / "agy")

@@ -347,7 +347,7 @@ class TestEndToEnd(unittest.TestCase):
             self.assertFalse(paths.migration_manifest.exists())
             self.assertEqual(paths.hub_summaries_pb.read_bytes(), orig_bytes["hub_pb"])
 
-            # 2. Real migration into isolated agy_home (default inline subagent mode!)
+            # 2. Real migration into isolated agy_home (default separate subagent mode!)
             rc = cli_main(["migrate", "--codex-home", str(codex_home), "--agy-home", str(agy_home)])
             self.assertEqual(rc, 0)
 
@@ -356,26 +356,25 @@ class TestEndToEnd(unittest.TestCase):
             self.assertFalse(paths.legacy_migration_manifest.exists())
             self.assertFalse(paths.legacy_backups_dir.exists())
 
-            # Default inline mode: ONLY 2 root .db files written (sub1 is inlined at 0 .db cost!)
+            # Default separate mode: 2 root .db files + 1 separate subagent .db written!
             self.assertTrue((paths.conversations_dir / f"{ids['root']}.db").exists())
             self.assertTrue((paths.conversations_dir / f"{ids['standalone']}.db").exists())
-            self.assertFalse((paths.conversations_dir / f"{ids['sub1']}.db").exists())
-            # Subagent transcript archived under parent's brain/subagents/
-            sub_md_files = list((paths.brain_dir / ids["root"] / "subagents").glob("*.md"))
-            self.assertEqual(len(sub_md_files), 1)
-            self.assertIn("Checked nftables, MTU clamping missing.", sub_md_files[0].read_text("utf-8"))
+            self.assertTrue((paths.conversations_dir / f"{ids['sub1']}.db").exists())
+            self.assertFalse((paths.brain_dir / ids["root"] / "subagents").exists())
 
             # CRITICAL: Verify OS filesystem mtime of migrated .db matches real historical last_modified_ms!
             root_db_mtime = (paths.conversations_dir / f"{ids['root']}.db").stat().st_mtime
             sa_db_mtime = (paths.conversations_dir / f"{ids['standalone']}.db").stat().st_mtime
+            sub_db_mtime = (paths.conversations_dir / f"{ids['sub1']}.db").stat().st_mtime
             self.assertAlmostEqual(root_db_mtime, 1760000050.0, delta=2.0)
             self.assertAlmostEqual(sa_db_mtime, 1760001050.0, delta=2.0)
+            self.assertAlmostEqual(sub_db_mtime, 1790848804.0, delta=2.0)
 
-            # Verify migrated conversations pass verifier with 0 errors (including mtime & 500-cap check!)
-            rep = verify_agy_target(paths, only_cids=[ids["root"], ids["standalone"]])
+            # Verify migrated conversations pass verifier with 0 errors
+            rep = verify_agy_target(paths, only_cids=[ids["root"], ids["sub1"], ids["standalone"]])
             self.assertTrue(rep.ok, f"verify errors: {rep.errors}")
-            self.assertEqual(rep.checked_conversations, 2)
-            self.assertEqual(rep.checked_mtimes, 2)
+            self.assertEqual(rep.checked_conversations, 3)
+            self.assertEqual(rep.checked_mtimes, 3)
             self.assertEqual(rep.checked_media_files, 1)  # recovered PNG from .jsonl.zst!
 
             # Verify POSIX file permission bits match Antigravity native conventions (0o644 vs 0o600)
@@ -391,6 +390,11 @@ class TestEndToEnd(unittest.TestCase):
                     self.assertTrue(brain_files, f"Expected files under brain/{cid}/")
                     for bf in brain_files:
                         self.assertEqual(stat.S_IMODE(bf.stat().st_mode), 0o644, f"Unexpected mode on {bf}")
+                self.assertEqual(stat.S_IMODE((paths.conversations_dir / f"{ids['sub1']}.db").stat().st_mode), 0o600)
+                sub_brain_files = [p for p in (paths.brain_dir / ids["sub1"]).rglob("*") if p.is_file()]
+                self.assertTrue(sub_brain_files, f"Expected files under brain/{ids['sub1']}/")
+                for bf in sub_brain_files:
+                    self.assertEqual(stat.S_IMODE(bf.stat().st_mode), 0o644, f"Unexpected mode on {bf}")
                 self.assertEqual(stat.S_IMODE(paths.hub_summaries_pb.stat().st_mode), 0o600)
 
             # Verify existing overlapping project was merged & preserved settings + native conversation untouched
@@ -410,7 +414,7 @@ class TestEndToEnd(unittest.TestCase):
             hub = decode_agyhub_summaries(paths.hub_summaries_pb.read_bytes())
             self.assertIn(ids["conflict"], hub)
             self.assertIn(ids["root"], hub)
-            self.assertNotIn(ids["sub1"], hub)
+            self.assertIn(ids["sub1"], hub)
             self.assertIn(ids["standalone"], hub)
 
             # Verify FTS5 full-text search works for both Chinese (prefix query, matching unicode61 + prefix='1 2 3') & English
@@ -446,8 +450,89 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(paths.hub_summaries_pb.read_bytes(), orig_bytes["hub_pb"])
             self.assertFalse(new_proj_path.exists())
             self.assertFalse((paths.conversations_dir / f"{ids['root']}.db").exists())
+            self.assertFalse((paths.conversations_dir / f"{ids['sub1']}.db").exists())
             self.assertFalse((paths.brain_dir / ids["root"]).exists())
             self.assertFalse(paths.migration_manifest.exists())
+
+    def test_inline_to_separate_mode_upgrade_and_annotations_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_a = root / "repos" / "repo-a"
+            repo_b = root / "repos" / "repo-b"
+            repo_c = root / "repos" / "repo-c"
+            for p in (repo_a, repo_b, repo_c):
+                p.mkdir(parents=True, exist_ok=True)
+            codex_home = root / "codex_home"
+            agy_home = root / "agy_home"
+            ids = _build_synthetic_codex(codex_home, repo_a, repo_b, repo_c)
+            _seed_existing_agy(agy_home, repo_a, ids["conflict"])
+            paths = AgyPaths.custom(agy_home)
+
+            # 1. Initial migration in inline mode
+            rc1 = cli_main([
+                "migrate",
+                "--codex-home", str(codex_home),
+                "--agy-home", str(agy_home),
+                "--subagent-mode", "inline",
+            ])
+            self.assertEqual(rc1, 0)
+            self.assertFalse((paths.conversations_dir / f"{ids['sub1']}.db").exists())
+            sub_dir = paths.brain_dir / ids["root"] / "subagents"
+            sub_md_files = list(sub_dir.glob("*.md"))
+            self.assertEqual(len(sub_md_files), 1)
+            self.assertIn("Checked nftables, MTU clamping missing.", sub_md_files[0].read_text("utf-8"))
+
+            # Simulate user viewing & pinning ids["root"] in Antigravity, and record standalone.db inode
+            ann_root = paths.annotations_dir / f"{ids['root']}.pbtxt"
+            ann_root.write_text(
+                'title:"诊断软路由分流问题"  last_user_view_time:{seconds:1799999999  nanos:123000000}  pinned:true',
+                encoding="utf-8",
+            )
+            sa_ino_before = (paths.conversations_dir / f"{ids['standalone']}.db").stat().st_ino
+
+            # 2. Switch to default separate mode WITHOUT --force-update:
+            #    - ids["root"] (has subagent) MUST auto-upgrade in-place & clean brain/<root>/subagents/
+            #    - ids["sub1"] MUST be created as its own .db
+            #    - ids["standalone"] (0 subagents) MUST stay untouched!
+            rc2 = cli_main([
+                "migrate",
+                "--codex-home", str(codex_home),
+                "--agy-home", str(agy_home),
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertTrue((paths.conversations_dir / f"{ids['sub1']}.db").exists())
+            self.assertFalse(sub_dir.exists())  # old subagents/ directory completely removed!
+            self.assertEqual((paths.conversations_dir / f"{ids['standalone']}.db").stat().st_ino, sa_ino_before)
+
+            # Verify root's annotations preserved AGY-side last_user_view_time and pinned:true
+            new_ann = ann_root.read_text("utf-8")
+            self.assertIn("seconds:1799999999", new_ann)
+            self.assertIn("pinned:true", new_ann)
+
+            # Verify backup manifest only overwrote root (not standalone) and created sub1
+            backups = sorted(paths.backups_dir.iterdir())
+            run2_manifest = json.loads((backups[-1] / "run_manifest.json").read_text("utf-8"))
+            self.assertEqual(run2_manifest["overwritten_conversations"], [ids["root"]])
+            self.assertEqual(run2_manifest["created_conversations"], [ids["sub1"]])
+
+            # Verify upgraded root + new sub1 pass verifier cleanly
+            rep = verify_agy_target(paths, only_cids=[ids["root"], ids["sub1"], ids["standalone"]])
+            self.assertTrue(rep.ok, f"verify errors: {rep.errors}")
+
+            # 3. Third run is 100% idempotent (0 writes, 0 overwrites)
+            root_ino_after = (paths.conversations_dir / f"{ids['root']}.db").stat().st_ino
+            rc3 = cli_main([
+                "migrate",
+                "--codex-home", str(codex_home),
+                "--agy-home", str(agy_home),
+            ])
+            self.assertEqual(rc3, 0)
+            self.assertEqual((paths.conversations_dir / f"{ids['root']}.db").stat().st_ino, root_ino_after)
+
+            # 4. Rollback the upgrade run restores inline subagents/*.md and deletes sub1.db!
+            rollback_backup(backups[-1])
+            self.assertFalse((paths.conversations_dir / f"{ids['sub1']}.db").exists())
+            self.assertEqual(len(list(sub_dir.glob("*.md"))), 1)
 
     def test_separate_subagent_mode_and_slot_cap_and_clean_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as td:

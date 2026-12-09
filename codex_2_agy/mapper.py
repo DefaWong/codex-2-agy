@@ -1030,7 +1030,7 @@ def map_codex_thread(
     codex_home: Path,
     root_conversation_id: str = "",
     subagent_roles: Optional[Dict[str, str]] = None,
-    subagent_mode: str = "inline",
+    subagent_mode: str = "separate",
     separate_subagent_ids: Optional[set[str]] = None,
     inline_subagents: Optional[Dict[str, InlineSubagentSummary]] = None,
 ) -> MappedConversation:

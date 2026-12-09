@@ -39,6 +39,7 @@ from .agy_proto import (
     encode_cascade_trajectory_summary,
     encode_conversation_annotations,
     encode_trajectory_metadata,
+    parse_annotations_pbtxt,
 )
 from .safety import (
     BackupManager,
@@ -162,8 +163,7 @@ CREATE TABLE IF NOT EXISTS conversation_parents (
 
 FTS_CHUNK_MAX_BYTES = 200_000
 
-# Antigravity language_server (v2.34+) hard-codes a 500-file pruning cap on conversations/*.db
-# (counting BOTH root conversations and separate subagent DBs by OS filesystem mtime).
+# Legacy 500-file pruning cap for older Antigravity (< 2.39); v2.39+ removed this limit.
 AGY_HARD_CONVERSATION_LIMIT = 500
 DEFAULT_RESERVE_SLOTS = 50
 
@@ -474,7 +474,7 @@ class AgyWriter:
         paths: AgyPaths,
         backup: BackupManager,
         *,
-        max_total_dbs: Optional[int] = AGY_HARD_CONVERSATION_LIMIT,
+        max_total_dbs: Optional[int] = None,
     ) -> None:
         self.paths = paths
         self.backup = backup
@@ -576,14 +576,27 @@ class AgyWriter:
         db_path = self.paths.conversations_dir / f"{cid}.db"
         ann_path = self.paths.annotations_dir / f"{cid}.pbtxt"
 
-        # Hard slot guard: never allow creating a new .db that exceeds max_total_dbs (e.g. 500 - reserve)
+        # Optional slot guard when caller specifies an explicit max_total_dbs cap
         if cid not in self._live_disk_cids and self.max_total_dbs is not None:
             if len(self._live_disk_cids) + 1 > self.max_total_dbs:
                 raise RuntimeError(
                     f"Slot budget exceeded: writing {cid}.db would bring conversations/*.db to "
-                    f"{len(self._live_disk_cids) + 1}, exceeding max_total_dbs={self.max_total_dbs} "
-                    f"(Antigravity hard limit is {AGY_HARD_CONVERSATION_LIMIT})."
+                    f"{len(self._live_disk_cids) + 1}, exceeding max_total_dbs={self.max_total_dbs}."
                 )
+
+        # Preserve user's Antigravity-side view time / pin / archive flags when overwriting a root conversation
+        is_subagent = bool(conv.parent_conversation_id)
+        eff_last_view_ms = conv.last_modified_ms
+        eff_archived = conv.archived
+        eff_pinned = conv.pinned
+        if not is_subagent and (is_overwrite or ann_path.exists()) and ann_path.exists():
+            try:
+                prev_ann = parse_annotations_pbtxt(ann_path.read_text("utf-8", errors="replace"))
+                eff_last_view_ms = max(eff_last_view_ms, prev_ann.last_user_view_time_ms)
+                eff_archived = eff_archived or prev_ann.archived
+                eff_pinned = eff_pinned or prev_ann.pinned
+            except Exception:
+                pass
 
         if is_overwrite or db_path.exists():
             self.backup.backup_file(db_path)
@@ -594,7 +607,6 @@ class AgyWriter:
             self.backup.record_created_conversation(cid)
 
         # 1. Build TrajectoryMetadata & CascadeTrajectorySummary protobufs
-        is_subagent = bool(conv.parent_conversation_id)
         root_cid = conv.root_conversation_id or cid
         traj_meta_blob = encode_trajectory_metadata(
             workspaces=conv.workspaces,
@@ -614,9 +626,9 @@ class AgyWriter:
             if is_subagent
             else encode_conversation_annotations(
                 title=conv.title,
-                last_user_view_time_ms=conv.last_modified_ms,
-                archived=conv.archived,
-                pinned=conv.pinned,
+                last_user_view_time_ms=eff_last_view_ms,
+                archived=eff_archived,
+                pinned=eff_pinned,
             )
         )
 
@@ -701,8 +713,8 @@ class AgyWriter:
 
         os.chmod(tmp_db, 0o600)
         os.replace(tmp_db, db_path)
-        # CRITICAL: Sync OS filesystem mtime to real historical last_modified_ms so Antigravity's
-        # startup PruneAll(500) never treats migrated Codex chats as newer than native agy sessions!
+        # Sync OS filesystem mtime to real historical last_modified_ms so migrated Codex chats keep
+        # accurate historical ordering (and stay safe even on older Antigravity builds with PruneAll)
         set_path_mtime_ms(db_path, target_mtime_ms)
         self._live_disk_cids.add(cid)
 
@@ -710,12 +722,12 @@ class AgyWriter:
         if not is_subagent:
             pbtxt = encode_annotations_pbtxt(
                 title=conv.title,
-                last_user_view_time_ms=conv.last_modified_ms,
-                archived=conv.archived,
-                pinned=conv.pinned,
+                last_user_view_time_ms=eff_last_view_ms,
+                archived=eff_archived,
+                pinned=eff_pinned,
             )
             atomic_write_text(ann_path, pbtxt, mode=0o644)
-            set_path_mtime_ms(ann_path, target_mtime_ms)
+            set_path_mtime_ms(ann_path, max(target_mtime_ms, eff_last_view_ms))
 
         # 4. Write brain/<cid>/ directory (assets, large step outputs, transcripts)
         self._write_brain_dir(conv, is_overwrite=is_overwrite, target_mtime_ms=target_mtime_ms)
@@ -761,19 +773,20 @@ class AgyWriter:
         # 6. Update FTS5 index (root conversations; matching native agy)
         self._summaries_conn.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (cid,))
         if not is_subagent:
-            self._insert_fts_rows(conv)
+            self._insert_fts_rows(conv, archived=eff_archived)
 
         # 7. Stage agyhub_summaries_proto.pb entry
         self._hub_summaries[cid] = raw_summary
         self._hub_dirty = True
 
-    def _insert_fts_rows(self, conv: MappedConversation) -> None:
+    def _insert_fts_rows(self, conv: MappedConversation, *, archived: Optional[bool] = None) -> None:
         assert self._summaries_conn is not None
         cid = conv.conversation_id
         ws_basename = ""
         if conv.workspaces:
             ws_basename = os.path.basename(file_uri_to_path(conv.workspaces[0].folder_uri))
         last_step_created_ms = conv.steps[-1].created_at_ms if conv.steps else conv.last_modified_ms
+        is_archived = conv.archived if archived is None else archived
         # Metadata header row (chunk_index = -1)
         self._summaries_conn.execute(
             """
@@ -789,7 +802,7 @@ class AgyWriter:
                 conv.last_modified_ms * 1_000_000,
                 len(conv.steps),
                 last_step_created_ms * 1_000_000,
-                1 if conv.archived else 0,
+                1 if is_archived else 0,
                 conv.title,
                 ws_basename,
                 conv.project_name if conv.project_id != OUTSIDE_OF_PROJECT_ID else "",
@@ -890,9 +903,7 @@ class AgyWriter:
                 if old_f.is_file():
                     old_f.unlink()
         if is_overwrite and subagents_dir.exists():
-            for old_f in subagents_dir.iterdir():
-                if old_f.is_file():
-                    old_f.unlink()
+            shutil.rmtree(subagents_dir, ignore_errors=True)
         if is_overwrite and steps_dir.exists():
             shutil.rmtree(steps_dir, ignore_errors=True)
         uploaded_dir.mkdir(parents=True, exist_ok=True)

@@ -18,7 +18,6 @@ from .agy_proto import (
     decode_agyhub_summaries,
 )
 from .agy_store import (
-    AGY_HARD_CONVERSATION_LIMIT,
     AgyPaths,
     file_uri_to_path,
     load_existing_agy_disk_conversation_ids,
@@ -50,6 +49,7 @@ def verify_agy_target(
     paths: AgyPaths,
     *,
     only_cids: Optional[List[str]] = None,
+    max_total_dbs: Optional[int] = None,
 ) -> VerificationReport:
     """Verify Antigravity projects, conversation DBs, protobuf wire integrity, tool pairing, FTS5, and media."""
     rep = VerificationReport()
@@ -69,13 +69,12 @@ def verify_agy_target(
                 rep.warnings.append(f"Duplicate project folder {nfp} in projects {seen_folders[nfp]} and {pid}")
             seen_folders[nfp] = pid
 
-    # 1b. Hard 500-file cap check on conversations/*.db
+    # 1b. Count conversations/*.db and enforce optional caller-specified cap
     disk_cids = load_existing_agy_disk_conversation_ids(paths)
     rep.disk_db_count = len(disk_cids)
-    if rep.disk_db_count > AGY_HARD_CONVERSATION_LIMIT:
+    if max_total_dbs is not None and rep.disk_db_count > max_total_dbs:
         rep.errors.append(
-            f"conversations/*.db count ({rep.disk_db_count}) exceeds Antigravity hard limit "
-            f"({AGY_HARD_CONVERSATION_LIMIT}); language_server will prune oldest .db files on next startup!"
+            f"conversations/*.db count ({rep.disk_db_count}) exceeds configured max_total_dbs ({max_total_dbs})."
         )
 
     # 2. conversation_summaries.db + agyhub_summaries_proto.pb consistency

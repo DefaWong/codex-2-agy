@@ -6,14 +6,13 @@
 
 - **严格只读 Codex**：通过 SQLite `?mode=ro&immutable=1` 打开 `state_5.sqlite` / `thread_history_1.sqlite`，在内存中流式解压 `.jsonl.zst`，绝不向 `~/.codex/` 写入或修改任何字节。
 - **活体进程安全锁（防自杀）**：向真实 `~/.gemini` 写入、清理或回滚前，自动检测运行中的 Antigravity 桌面端与 `language_server` 进程（支持 macOS / Linux / Windows）；如果 `agy` 正在运行，立即拦截并退出（返回码 `2`）。
-- **历史 `mtime` 精确同步 + Antigravity 500 会话硬上限保护**：
-  - Antigravity `language_server` 启动时对 `~/.gemini/antigravity/conversations/*.db` 硬编码了 **500 个文件上限**（按 OS 文件系统 `mtime` 淘汰最旧会话，且主会话与独立 Subagent 合并计数）。
-  - 本工具写入每个 `.db`（以及 `.pbtxt` 和 `brain/<cid>`）后强制调用 `os.utime()` 同步为该会话在 Codex 里的**真实历史修改时间**，确保历史会话绝不会覆盖/挤掉较新的原生 agy 会话。
-  - 每次迁移自动扣除**预留槽位（可通过 `--reserve-slots N` 自定义，默认 `50`，即总目标上限 `450/500`）**与磁盘已有 `.db` 占用，按 Codex 会话**更新时间倒序**自动选择可迁入的最新会话；同时在写入层和校验层均有硬上限拦截。
-- **零槽位内联 Subagent（默认 `--subagent-mode inline`）**：
-  - 默认不再为 Codex `thread_spawn` 子代理单独创建 `.db`（避免 400+ 子代理吃光 500 槽位），也不产生会报 `Conversation unavailable` 的死链 `AgentRef`。
-  - 在父会话对应步骤中内联渲染折叠卡片（任务指令、执行摘要、最终结论），并将子代理完整对话过程无损存档为 `brain/<父会话id>/subagents/<role>_<id>.md`（不计入 500 槽位）。
-  - 如需为少数重点会话生成原生独立子代理面板，可显式指定 `--subagent-mode separate`；也可使用 `--subagent-mode skip` 跳过子代理。
+- **历史 `mtime` 精确同步 + 可选槽位上限保护**：
+  - 本工具写入每个 `.db`（以及 `.pbtxt` 和 `brain/<cid>`）后强制调用 `os.utime()` 同步为该会话在 Codex 里的**真实历史修改时间**，确保历史会话按真实时间排序，且绝不会挤掉较新的原生 agy 会话。
+  - Antigravity 2.39+ 已取消历史版本的 500 会话数量限制，因此默认**不限制总会话数**，可将全部 Codex 会话完整迁入；如需手动限流或兼容旧版 Antigravity (< 2.39)，可按需传入 `--max-total N` 或 `--reserve-slots N`。
+- **原生独立 Subagent（默认 `--subagent-mode separate`）+ 智能模式升级**：
+  - 默认为每个 Codex `thread_spawn` 子代理（含多层嵌套子代理）独立创建原生 `.db`，父会话中的子代理卡片可直接点击展开完整执行过程，且子代理带有 `parent_conversation_id` 不会污染侧边栏。
+  - 若此前使用旧版 `--subagent-mode inline` 迁移过，再次运行默认 `separate` 迁移时，工具会**自动识别含子代理的父会话并就地升级覆写**，同步清理旧的 `brain/<父会话id>/subagents/`，而零子代理的已迁会话保持完全不动；覆写时自动保留 AGY 侧的 `last_user_view_time` / `pinned` / `archived` 状态。
+  - 如仍希望节省空间或避免独立子代理 `.db`，仍可显式指定 `--subagent-mode inline`（内联折叠并存档至 `brain/<父会话id>/subagents/*.md`）或 `--subagent-mode skip`。
 - **项目目录内独立备份与状态管理（不污染 `~/.gemini/antigravity/`）**：
   - 所有迁移备份快照与清单默认保存在**当前项目目录** `./migration_state/` 下（`migration_state/backups/<run_id>` 与 `migration_state/manifest.json`，可通过 `--state-dir` 自定义），绝不在 `~/.gemini/antigravity/` 中写入工具元数据。
   - 内置 `clean-orphans` 子命令，可一键清理无对应 `.db` 的孤儿索引、锁文件，并将旧版遗留在 `~/.gemini/antigravity/` 下的备份迁回 `./migration_state/legacy_backups/`。
@@ -39,12 +38,12 @@ codex-2-agy/
 │   ├── __main__.py              # 支持 `python3 -m codex_2_agy`
 │   ├── protobuf_wire.py         # 零依赖 Protobuf 二进制编解码器
 │   ├── agy_proto.py             # Antigravity Protobuf Schema 构造器
-│   ├── agy_store.py             # agy 项目 / 会话 DB / mtime 同步 / 500 锁 / 孤儿清理
+│   ├── agy_store.py             # agy 项目 / 会话 DB / mtime 同步 / 元数据保留 / 孤儿清理
 │   ├── codex_reader.py          # 严格只读 Codex 读取器（含 .jsonl.zst 流式解压）
-│   ├── mapper.py                # 16 种 Codex item + inline/separate Subagent 无损映射器
-│   ├── project_merger.py        # 项目合并、9 级归属解析与 500 槽位倒序预算规划器
+│   ├── mapper.py                # 16 种 Codex item + separate/inline Subagent 无损映射器
+│   ├── project_merger.py        # 项目合并、9 级归属解析、模式升级检测与可选槽位预算规划器
 │   ├── safety.py                # 进程安全锁、原子写、快照备份与回滚
-│   ├── verify.py                # SQLite / 500 上限 / mtime / Protobuf / 配对 / 媒体 / FTS5 校验器
+│   ├── verify.py                # SQLite / mtime / Protobuf / 配对 / 媒体 / FTS5 校验器
 │   └── cli.py                   # plan / migrate / verify / clean-orphans / rollback / inspect
 └── tests/                       # 单元测试与端到端合成集成测试
 ```
@@ -61,7 +60,7 @@ codex-2-agy/
 cd codex-2-agy
 ```
 
-### 1. 只读预览槽位预算与迁移计划（随时可跑，无需退出 agy）
+### 1. 只读预览会话规模与迁移计划（随时可跑，无需退出 agy）
 
 ```bash
 python3 -m codex_2_agy plan
@@ -74,17 +73,17 @@ python3 -m codex_2_agy clean-orphans --dry-run   # 先预览
 python3 -m codex_2_agy clean-orphans             # 执行清理并将旧备份移回 ./migration_state/
 ```
 
-### 3. 执行安全迁移（默认 `inline` Subagent + 预留 50 个槽位 + 倒序选最新会话）
+### 3. 执行安全迁移（默认原生 `separate` Subagent + 全量迁入 + 自动识别 `inline → separate` 升级）
 
 请先 `Cmd+Q` 退出 Antigravity：
 
 ```bash
-python3 -m codex_2_agy migrate
-# 如需自定义预留槽位数（例如仅预留 10 个槽位，最多迁入至 490/500）：
-python3 -m codex_2_agy migrate --reserve-slots 10
+python3 -m codex_2_agy migrate --update-existing
+# 如需手动限制总 .db 上限（可选）：
+python3 -m codex_2_agy migrate --max-total 1000
 ```
 
-迁移完成后工具会自动运行完整性校验（含 500 上限校验与历史 `mtime` 一致性校验），并打印保存在 `./migration_state/backups/<run_id>` 的快照目录与一键回滚命令。
+迁移完成后工具会自动运行完整性校验（含历史 `mtime`、SQLite、Protobuf、工具配对与媒体校验），并打印保存在 `./migration_state/backups/<run_id>` 的快照目录与一键回滚命令。
 
 ### 4. 一键回滚
 
@@ -98,11 +97,11 @@ python3 -m codex_2_agy rollback --backup-dir ./migration_state/backups/<run_id>
 
 | 命令 / 参数 | 说明 |
 | --- | --- |
-| `plan [-v]` | 只读预览 500 槽位预算、项目合并与按时间倒序入选的会话 |
+| `plan [-v]` | 只读预览会话规模、项目合并、模式升级与按时间倒序入选的会话 |
 | `migrate --dry-run` | 全流程演练，不写入任何文件 |
-| `plan / migrate --reserve-slots N` | 在 500 硬上限内为原生会话预留 N 个槽位（可选，默认 `50`，即上限 `450/500`） |
-| `migrate --max-total N` | 直接指定迁移后总 `.db` 上限（最大 `500`） |
-| `migrate --subagent-mode inline\|separate\|skip` | Subagent 策略（默认 `inline` 占 0 槽位并存档 Markdown） |
+| `plan / migrate --max-total N` | 可选：手动指定迁移后总 `.db` 上限（默认无限制） |
+| `plan / migrate --reserve-slots N` | 可选（旧版 Antigravity < 2.39 兼容）：按旧版 500 上限预留 N 个槽位 |
+| `migrate --subagent-mode separate\|inline\|skip` | Subagent 策略（默认 `separate` 原生独立 `.db`） |
 | `migrate --state-dir <dir>` | 自定义备份与清单存放目录（默认 `./migration_state`） |
 | `migrate --agy-home /tmp/test-agy` | 迁移到独立测试目录（无需退出 agy） |
 | `migrate --only <uuid> [...]` | 仅迁移指定 Codex 线程 |
@@ -110,7 +109,7 @@ python3 -m codex_2_agy rollback --backup-dir ./migration_state/backups/<run_id>
 | `migrate --limit N` | 仅迁移最近 `N` 条顶层会话（按更新时间倒序） |
 | `migrate --update-existing` | 增量同步在 Codex 端有新改动的已迁会话 |
 | `clean-orphans [--dry-run]` | 清理无对应 `.db` 的孤儿索引/锁文件并迁移旧版残留备份 |
-| `verify [--only <uuid>]` | 独立校验 500 上限、历史 `mtime`、SQLite、Protobuf、工具配对、FTS5 与媒体 |
+| `verify [--only <uuid>] [--max-total N]` | 独立校验历史 `mtime`、SQLite、Protobuf、工具配对、FTS5 与媒体 |
 | `inspect <uuid>` | 查看单条 Codex 线程的解析详情 |
 
 ## 运行测试

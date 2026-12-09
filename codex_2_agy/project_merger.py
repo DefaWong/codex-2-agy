@@ -12,15 +12,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .agy_proto import OUTSIDE_OF_PROJECT_ID, WorkspaceInfo
 from .agy_store import (
-    AGY_HARD_CONVERSATION_LIMIT,
-    DEFAULT_RESERVE_SLOTS,
     AgyProject,
     file_uri_to_path,
     path_to_file_uri,
 )
 from .codex_reader import CodexGlobalState, CodexProject, CodexThread
 
-SUBAGENT_MODES = ("inline", "separate", "skip")
+SUBAGENT_MODES = ("separate", "inline", "skip")
+DEFAULT_SUBAGENT_MODE = "separate"
 
 
 @dataclass
@@ -137,15 +136,17 @@ class ThreadResolution:
 
 @dataclass
 class SlotBudget:
-    hard_limit: int = AGY_HARD_CONVERSATION_LIMIT
-    reserve_slots: int = DEFAULT_RESERVE_SLOTS
-    max_total_dbs: int = AGY_HARD_CONVERSATION_LIMIT - DEFAULT_RESERVE_SLOTS
+    hard_limit: Optional[int] = None
+    reserve_slots: int = 0
+    max_total_dbs: Optional[int] = None
     existing_disk_dbs: int = 0
     existing_native_dbs: int = 0
     existing_migrated_dbs: int = 0
-    available_new_slots: int = 0
+    available_new_slots: Optional[int] = None
     planned_new_dbs: int = 0
     planned_overwrite_dbs: int = 0
+    planned_mode_upgrade_dbs: int = 0
+    planned_update_dbs: int = 0
     projected_total_dbs: int = 0
     trimmed_roots_by_budget: int = 0
     trimmed_subagents_by_budget: int = 0
@@ -163,9 +164,10 @@ class MigrationPlan:
     thread_resolutions: Dict[str, ThreadResolution]
     selected_threads: List[CodexThread]
     skipped_counts: Dict[str, int]
-    subagent_mode: str = "inline"
+    subagent_mode: str = DEFAULT_SUBAGENT_MODE
     inline_subagents_by_root: Dict[str, List[CodexThread]] = field(default_factory=dict)
     all_subagent_threads: Dict[str, CodexThread] = field(default_factory=dict)
+    thread_actions: Dict[str, str] = field(default_factory=dict)
     budget: SlotBudget = field(default_factory=SlotBudget)
 
 
@@ -316,9 +318,10 @@ def build_migration_plan(
     manifest_convos: Optional[Dict[str, Any]] = None,
     update_existing: bool = False,
     force_update: bool = False,
-    hard_limit: int = AGY_HARD_CONVERSATION_LIMIT,
-    reserve_slots: int = DEFAULT_RESERVE_SLOTS,
-    enforce_slot_budget: bool = True,
+    hard_limit: Optional[int] = None,
+    reserve_slots: int = 0,
+    max_total_dbs: Optional[int] = None,
+    enforce_slot_budget: Optional[bool] = None,
 ) -> MigrationPlan:
     if subagent_mode is None:
         if include_subagents is True:
@@ -326,7 +329,7 @@ def build_migration_plan(
         elif include_subagents is False:
             subagent_mode = "skip"
         else:
-            subagent_mode = "inline"
+            subagent_mode = DEFAULT_SUBAGENT_MODE
     if subagent_mode not in SUBAGENT_MODES:
         raise ValueError(f"Unsupported subagent_mode: {subagent_mode!r}; expected one of {SUBAGENT_MODES}")
 
@@ -549,15 +552,26 @@ def build_migration_plan(
         turns_cnt, items_cnt = thread_turn_counts.get(t.id, (0, 0))
         return turns_cnt == 0 and items_cnt == 0 and not t.has_user_event and not t.preview
 
-    def _thread_action_kind(t: CodexThread) -> str:
+    def _thread_action_kind(t: CodexThread, *, has_child_subagents: bool = False) -> str:
         """Classify a thread relative to current Antigravity disk DBs and migration manifest.
 
-        Returns one of: 'create', 'overwrite', 'skip_migrated', 'skip_native'.
+        Returns one of:
+          - 'create'
+          - 'overwrite_mode_upgrade' (root migrated under a different subagent_mode and has subagents)
+          - 'overwrite_update' (already migrated, updated in Codex or --force-update)
+          - 'skip_migrated'
+          - 'skip_native'
         """
         if t.id in manifest_map and t.id in disk_cids:
-            prev_ts = manifest_map[t.id].get("updated_at_ms", 0)
+            prev_meta = manifest_map[t.id]
+            if not t.is_thread_spawn:
+                prev_inlined = int(prev_meta.get("inlined_subagents", 0) or 0)
+                prev_mode = prev_meta.get("subagent_mode") or ("inline" if prev_inlined > 0 else "separate")
+                if (has_child_subagents or prev_inlined > 0) and prev_mode != subagent_mode:
+                    return "overwrite_mode_upgrade"
+            prev_ts = prev_meta.get("updated_at_ms", 0)
             if update_existing and (force_update or t.updated_at_ms > prev_ts):
-                return "overwrite"
+                return "overwrite_update"
             return "skip_migrated"
         if t.id in any_cids and t.id not in manifest_map:
             return "skip_native"
@@ -643,41 +657,56 @@ def build_migration_plan(
         elif root_id:
             valid_subs_by_root.setdefault(root_id, []).append(t)
 
-    # Compute Antigravity 500-conversation slot budget
-    eff_reserve = max(0, reserve_slots)
-    max_total_dbs = max(0, min(hard_limit, hard_limit - eff_reserve))
+    # Compute optional slot budget (unlimited by default on Antigravity 2.39+)
+    eff_reserve = max(0, int(reserve_slots or 0))
+    eff_max_total: Optional[int]
+    if max_total_dbs is not None:
+        eff_max_total = max(0, int(max_total_dbs))
+    elif hard_limit is not None:
+        eff_max_total = max(0, min(int(hard_limit), int(hard_limit) - eff_reserve))
+    else:
+        eff_max_total = None
+
+    eff_enforce_budget = (eff_max_total is not None) if enforce_slot_budget is None else (enforce_slot_budget and eff_max_total is not None)
     existing_migrated_on_disk = sum(1 for cid in disk_cids if cid in manifest_map)
     existing_native_on_disk = len(disk_cids) - existing_migrated_on_disk
-    available_new_slots = max(0, max_total_dbs - len(disk_cids))
+    available_new_slots: Optional[int] = (
+        max(0, eff_max_total - len(disk_cids)) if eff_max_total is not None else None
+    )
 
-    # Pass 2: select roots (and subagents) under the slot budget in reverse chronological order
+    # Pass 2: select roots (and subagents) under the optional slot budget in reverse chronological order
     selected_roots: List[CodexThread] = []
     selected_subagents: List[CodexThread] = []
     inline_subagents_by_root: Dict[str, List[CodexThread]] = {}
+    thread_actions: Dict[str, str] = {}
 
     planned_new_dbs = 0
-    planned_overwrite_dbs = 0
+    planned_mode_upgrade_dbs = 0
+    planned_update_dbs = 0
     trimmed_roots_by_budget = 0
     trimmed_subagents_by_budget = 0
     cutoff_updated_at_ms = 0
     budget_exceeded_explicit = False
 
     for r in candidate_roots:
-        r_kind = _thread_action_kind(r)
         r_subs = valid_subs_by_root.get(r.id, [])
+        r_kind = _thread_action_kind(r, has_child_subagents=bool(r_subs))
 
         r_new_cost = 1 if r_kind == "create" else 0
-        r_overwrite_cnt = 1 if r_kind == "overwrite" else 0
+        r_mode_up = 1 if r_kind == "overwrite_mode_upgrade" else 0
+        r_upd = 1 if r_kind == "overwrite_update" else 0
         if subagent_mode == "separate":
-            subs_new_cost = sum(1 for s in r_subs if _thread_action_kind(s) == "create")
-            subs_overwrite_cnt = sum(1 for s in r_subs if _thread_action_kind(s) == "overwrite")
+            sub_kinds = [(s, _thread_action_kind(s)) for s in r_subs]
+            subs_new_cost = sum(1 for _s, sk in sub_kinds if sk == "create")
+            subs_upd = sum(1 for _s, sk in sub_kinds if sk == "overwrite_update")
         else:
+            sub_kinds = []
             subs_new_cost = 0
-            subs_overwrite_cnt = 0
+            subs_upd = 0
 
         total_new_cost = r_new_cost + subs_new_cost
 
-        if enforce_slot_budget and only_set is None and total_new_cost > 0:
+        if eff_enforce_budget and available_new_slots is not None and only_set is None and total_new_cost > 0:
             if planned_new_dbs + total_new_cost > available_new_slots:
                 trimmed_roots_by_budget += 1
                 trimmed_subagents_by_budget += len(r_subs)
@@ -685,13 +714,17 @@ def build_migration_plan(
                 continue
 
         selected_roots.append(r)
+        thread_actions[r.id] = r_kind
         planned_new_dbs += total_new_cost
-        planned_overwrite_dbs += r_overwrite_cnt + subs_overwrite_cnt
+        planned_mode_upgrade_dbs += r_mode_up
+        planned_update_dbs += r_upd + subs_upd
         if total_new_cost > 0:
             cutoff_updated_at_ms = r.updated_at_ms
 
         if subagent_mode == "separate":
-            selected_subagents.extend(r_subs)
+            for s, sk in sub_kinds:
+                selected_subagents.append(s)
+                thread_actions[s.id] = sk
         elif subagent_mode == "inline":
             if r_subs:
                 inline_subagents_by_root[r.id] = r_subs
@@ -706,31 +739,35 @@ def build_migration_plan(
                 sk = _thread_action_kind(s)
                 if sk == "create":
                     planned_new_dbs += 1
-                elif sk == "overwrite":
-                    planned_overwrite_dbs += 1
+                elif sk == "overwrite_update":
+                    planned_update_dbs += 1
                 selected_subagents.append(s)
+                thread_actions[s.id] = sk
         elif subagent_mode == "skip":
             skipped["subagent_disabled"] += len(explicit_only_subs)
         else:
             skipped["subagent_inlined"] += len(explicit_only_subs)
 
-    if enforce_slot_budget and only_set is not None and planned_new_dbs > available_new_slots:
+    if eff_enforce_budget and available_new_slots is not None and only_set is not None and planned_new_dbs > available_new_slots:
         budget_exceeded_explicit = True
 
     # Keep roots newest-first; subagents by nesting_depth ascending
     selected_roots.sort(key=lambda x: (x.updated_at_ms, x.created_at_ms, x.id), reverse=True)
     selected_subagents.sort(key=lambda x: (x.nesting_depth, x.created_at_ms, x.id))
 
+    planned_overwrite_dbs = planned_mode_upgrade_dbs + planned_update_dbs
     budget = SlotBudget(
         hard_limit=hard_limit,
-        reserve_slots=eff_reserve,
-        max_total_dbs=max_total_dbs,
+        reserve_slots=eff_reserve if eff_max_total is not None else 0,
+        max_total_dbs=eff_max_total,
         existing_disk_dbs=len(disk_cids),
         existing_native_dbs=existing_native_on_disk,
         existing_migrated_dbs=existing_migrated_on_disk,
         available_new_slots=available_new_slots,
         planned_new_dbs=planned_new_dbs,
         planned_overwrite_dbs=planned_overwrite_dbs,
+        planned_mode_upgrade_dbs=planned_mode_upgrade_dbs,
+        planned_update_dbs=planned_update_dbs,
         projected_total_dbs=len(disk_cids) + planned_new_dbs,
         trimmed_roots_by_budget=trimmed_roots_by_budget,
         trimmed_subagents_by_budget=trimmed_subagents_by_budget,
@@ -750,5 +787,6 @@ def build_migration_plan(
         subagent_mode=subagent_mode,
         inline_subagents_by_root=inline_subagents_by_root,
         all_subagent_threads=all_subagent_threads,
+        thread_actions=thread_actions,
         budget=budget,
     )

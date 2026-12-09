@@ -44,6 +44,7 @@ from codex_2_agy.agy_proto import (
     encode_tool_search_web,
     encode_trajectory_metadata,
     encode_user_input,
+    parse_annotations_pbtxt,
 )
 from codex_2_agy.protobuf_wire import (
     decode_fields,
@@ -260,6 +261,17 @@ class TestProtobufWire(unittest.TestCase):
         self.assertIn('title:"Fix \\"quote\\" \\\\ slash\\nline2"', txt)
         self.assertIn("seconds:1760000000 nanos:500000000", txt)
         self.assertIn("pinned:true", txt)
+        parsed = parse_annotations_pbtxt(txt)
+        self.assertEqual(parsed.last_user_view_time_ms, 1_760_000_000_500)
+        self.assertTrue(parsed.pinned)
+        self.assertFalse(parsed.archived)
+
+        # Tokens inside quoted title must not trigger archived/pinned
+        tricky = 'title:"Bug: archived:true pinned:true"  archived:false  last_user_view_time:{seconds:1796270440  nanos:231000000}'
+        parsed2 = parse_annotations_pbtxt(tricky)
+        self.assertEqual(parsed2.last_user_view_time_ms, 1_796_270_440_231)
+        self.assertFalse(parsed2.archived)
+        self.assertFalse(parsed2.pinned)
 
 
 if __name__ == "__main__":

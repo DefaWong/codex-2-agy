@@ -7,6 +7,7 @@ and tools.proto.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -853,6 +854,37 @@ def encode_conversation_annotations(
     parts.append(f_msg(7, encode_timestamp_ms(last_user_view_time_ms)))
     parts.append(f_bool(12, pinned))
     return b"".join(parts)
+
+
+@dataclass
+class ParsedAnnotations:
+    last_user_view_time_ms: int = 0
+    archived: bool = False
+    pinned: bool = False
+
+
+def parse_annotations_pbtxt(text: str) -> ParsedAnnotations:
+    """Parse last_user_view_time, archived, and pinned from annotations/<cid>.pbtxt."""
+    if not text:
+        return ParsedAnnotations()
+    # Strip quoted strings so literal tokens inside title:"..." are never misread as fields
+    stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+    view_ms = 0
+    m_view = re.search(
+        r"\blast_user_view_time\s*:\s*\{[^}]*?\bseconds\s*:\s*(\d+)(?:[^}]*?\bnanos\s*:\s*(\d+))?[^}]*\}",
+        stripped,
+    )
+    if m_view:
+        sec = int(m_view.group(1))
+        nanos = int(m_view.group(2) or "0")
+        view_ms = sec * 1000 + nanos // 1_000_000
+    m_arch = re.search(r"\barchived\s*:\s*(true|false)\b", stripped)
+    m_pin = re.search(r"\bpinned\s*:\s*(true|false)\b", stripped)
+    return ParsedAnnotations(
+        last_user_view_time_ms=view_ms,
+        archived=(m_arch.group(1) == "true") if m_arch else False,
+        pinned=(m_pin.group(1) == "true") if m_pin else False,
+    )
 
 
 def encode_annotations_pbtxt(

@@ -13,7 +13,6 @@ from typing import Any, Dict, List, Optional
 from .agy_proto import OUTSIDE_OF_PROJECT_ID
 from .agy_store import (
     AGY_HARD_CONVERSATION_LIMIT,
-    DEFAULT_RESERVE_SLOTS,
     AgyPaths,
     AgyWriter,
     clean_orphans,
@@ -30,7 +29,7 @@ from .mapper import (
     pick_best_title,
     subagent_display_role,
 )
-from .project_merger import SUBAGENT_MODES, MigrationPlan, build_migration_plan
+from .project_merger import DEFAULT_SUBAGENT_MODE, SUBAGENT_MODES, MigrationPlan, build_migration_plan
 from .safety import (
     BackupManager,
     LiveAntigravityError,
@@ -59,16 +58,24 @@ def resolve_agy_paths(args: argparse.Namespace) -> AgyPaths:
 def _resolve_subagent_mode(args: argparse.Namespace) -> str:
     if getattr(args, "no_subagents", False):
         return "skip"
-    mode = getattr(args, "subagent_mode", None) or "inline"
+    mode = getattr(args, "subagent_mode", None) or DEFAULT_SUBAGENT_MODE
     return mode
 
 
-def _resolve_reserve_slots(args: argparse.Namespace) -> int:
+def _resolve_budget_options(args: argparse.Namespace) -> tuple[Optional[int], int, Optional[int], bool]:
+    """Resolve (hard_limit, reserve_slots, max_total_dbs, enforce_slot_budget).
+
+    Antigravity 2.39+ has no 500-conversation cap, so by default all limits are None (unlimited).
+    - `--max-total N` sets an explicit total .db cap (any N >= 0).
+    - `--reserve-slots N` (without `--max-total`) enables legacy 500-cap compatibility mode.
+    """
     max_total = getattr(args, "max_total", None)
     if max_total is not None:
-        clamped = max(0, min(AGY_HARD_CONVERSATION_LIMIT, int(max_total)))
-        return AGY_HARD_CONVERSATION_LIMIT - clamped
-    return max(0, int(getattr(args, "reserve_slots", DEFAULT_RESERVE_SLOTS)))
+        return (None, 0, max(0, int(max_total)), True)
+    reserve = getattr(args, "reserve_slots", None)
+    if reserve is not None:
+        return (AGY_HARD_CONVERSATION_LIMIT, max(0, int(reserve)), None, True)
+    return (None, 0, None, False)
 
 
 def _build_plan_from_args(
@@ -86,6 +93,7 @@ def _build_plan_from_args(
     codex_threads = reader.load_threads(si_titles)
     turn_counts = reader.get_thread_turn_counts()
     existing_agy_projects = load_existing_agy_projects(agy_paths)
+    hard_limit, reserve_slots, max_total_dbs, enforce_budget = _resolve_budget_options(args)
 
     return build_migration_plan(
         codex_projects=codex_projects,
@@ -105,9 +113,10 @@ def _build_plan_from_args(
         manifest_convos=manifest_convos,
         update_existing=getattr(args, "update_existing", False),
         force_update=getattr(args, "force_update", False),
-        hard_limit=AGY_HARD_CONVERSATION_LIMIT,
-        reserve_slots=_resolve_reserve_slots(args),
-        enforce_slot_budget=True,
+        hard_limit=hard_limit,
+        reserve_slots=reserve_slots,
+        max_total_dbs=max_total_dbs,
+        enforce_slot_budget=enforce_budget,
     )
 
 
@@ -123,25 +132,39 @@ def print_plan_summary(
     verbose: bool = False,
 ) -> None:
     b = plan.budget
-    print("=== Antigravity 500 槽位预算 (Slot Budget) ===")
-    print(
-        f"  agy 硬上限: {b.hard_limit} | 预留槽位: {b.reserve_slots} | 本次总上限: {b.max_total_dbs}"
-    )
-    print(
-        f"  磁盘现有 .db: {b.existing_disk_dbs} (原生 {b.existing_native_dbs} + 已迁 {b.existing_migrated_dbs}) "
-        f"| 剩余可新增槽位: {b.available_new_slots}"
-    )
-    print(
-        f"  本次预计新增 .db: {b.planned_new_dbs} | 更新已有: {b.planned_overwrite_dbs} "
-        f"| 迁移后预计总数: {b.projected_total_dbs}/{b.hard_limit} (余量 {max(0, b.hard_limit - b.projected_total_dbs)})"
-    )
-    inlined_total = sum(len(v) for v in plan.inline_subagents_by_root.values())
-    if plan.subagent_mode == "inline":
-        print(f"  Subagent 策略: inline（{inlined_total} 个子代理将内联折叠进父会话并存档至 brain/<父id>/subagents/，占 0 槽位）")
-    elif plan.subagent_mode == "separate":
-        print("  Subagent 策略: separate（每个子代理独立生成 .db，计入 500 槽位）")
+    print("=== 会话规模与槽位概览 (Storage & Budget) ===")
+    if b.max_total_dbs is None:
+        print("  总上限: 无限制（Antigravity 2.39+ 已移除 500 会话上限；如需手动限流可传 --max-total N）")
+        print(
+            f"  磁盘现有 .db: {b.existing_disk_dbs} (原生 {b.existing_native_dbs} + 已迁 {b.existing_migrated_dbs})"
+        )
+        print(
+            f"  本次预计新增 .db: {b.planned_new_dbs} | 模式升级覆写: {b.planned_mode_upgrade_dbs} "
+            f"| 增量更新覆写: {b.planned_update_dbs} | 迁移后预计总数: {b.projected_total_dbs}"
+        )
     else:
-        print("  Subagent 策略: skip（跳过子代理，父会话以纯摘要卡片展示，占 0 槽位）")
+        limit_desc = (
+            f"上限: {b.max_total_dbs} (硬上限 {b.hard_limit} - 预留 {b.reserve_slots})"
+            if b.hard_limit is not None
+            else f"自定义总上限: {b.max_total_dbs}"
+        )
+        print(f"  {limit_desc}")
+        print(
+            f"  磁盘现有 .db: {b.existing_disk_dbs} (原生 {b.existing_native_dbs} + 已迁 {b.existing_migrated_dbs}) "
+            f"| 剩余可新增槽位: {b.available_new_slots}"
+        )
+        print(
+            f"  本次预计新增 .db: {b.planned_new_dbs} | 模式升级覆写: {b.planned_mode_upgrade_dbs} "
+            f"| 增量更新覆写: {b.planned_update_dbs} | 迁移后预计总数: {b.projected_total_dbs}/{b.max_total_dbs} "
+            f"(余量 {max(0, b.max_total_dbs - b.projected_total_dbs)})"
+        )
+    inlined_total = sum(len(v) for v in plan.inline_subagents_by_root.values())
+    if plan.subagent_mode == "separate":
+        print("  Subagent 策略: separate（默认，每个子代理独立生成原生 .db，可在父会话卡片中点击展开且不污染侧边栏）")
+    elif plan.subagent_mode == "inline":
+        print(f"  Subagent 策略: inline（{inlined_total} 个子代理将内联折叠进父会话并存档至 brain/<父id>/subagents/）")
+    else:
+        print("  Subagent 策略: skip（跳过子代理，父会话以纯摘要卡片展示）")
     if b.trimmed_roots_by_budget > 0:
         cutoff_str = ms_to_local_iso(b.cutoff_updated_at_ms) if b.cutoff_updated_at_ms else "-"
         print(
@@ -183,25 +206,24 @@ def print_plan_summary(
 
     roots = [t for t in plan.selected_threads if not t.is_thread_spawn]
     subs = [t for t in plan.selected_threads if t.is_thread_spawn]
-    already_migrated = 0
-    will_update = 0
     will_create = 0
+    will_mode_upgrade = 0
+    will_update = 0
+    already_migrated = 0
     conflict_native = 0
-    manifest_convos = manifest.get("conversations", {})
 
     for t in plan.selected_threads:
-        if t.id in manifest_convos and t.id in existing_disk_cids:
-            prev_ts = manifest_convos[t.id].get("updated_at_ms", 0)
-            if update_existing and (force_update or t.updated_at_ms > prev_ts):
-                will_update += 1
-            else:
-                already_migrated += 1
-        elif t.id in existing_any_cids and t.id not in manifest_convos:
-            conflict_native += 1
-        elif t.id in existing_disk_cids:
-            conflict_native += 1
-        else:
+        act = plan.thread_actions.get(t.id, "create")
+        if act == "create":
             will_create += 1
+        elif act == "overwrite_mode_upgrade":
+            will_mode_upgrade += 1
+        elif act == "overwrite_update":
+            will_update += 1
+        elif act == "skip_migrated":
+            already_migrated += 1
+        else:
+            conflict_native += 1
 
     print("\n=== 会话迁移计划 (Conversation Migration Plan) ===")
     print(
@@ -209,8 +231,8 @@ def print_plan_summary(
         f"内联 Subagent: {inlined_total} | 将写入/检查合计: {len(plan.selected_threads)}"
     )
     print(
-        f"  本次新增: {will_create} | 本次更新: {will_update} | 已迁移跳过: {already_migrated} | "
-        f"与 agy 原生冲突跳过: {conflict_native}"
+        f"  本次新增: {will_create} | 模式升级覆写: {will_mode_upgrade} | Codex 增量更新: {will_update} | "
+        f"已迁移跳过: {already_migrated} | 与 agy 原生冲突跳过: {conflict_native}"
     )
     print(f"  过滤/截断统计: {plan.skipped_counts}")
 
@@ -302,15 +324,15 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         if plan.budget.budget_exceeded_explicit:
             print(
                 f"\n[BLOCKED] --only 指定的新增会话需要 {plan.budget.planned_new_dbs} 个槽位，"
-                f"但当前仅剩 {plan.budget.available_new_slots} 个安全槽位（上限 {plan.budget.max_total_dbs}/500）。"
-                "请减少指定会话数、改用 `--subagent-mode inline`，或调小 `--reserve-slots`。",
+                f"但当前仅剩 {plan.budget.available_new_slots} 个槽位（上限 {plan.budget.max_total_dbs}）。"
+                "请减少指定会话数、改用 `--subagent-mode inline`，或调大/去掉 `--max-total`。",
                 file=sys.stderr,
             )
             return 2
-        if plan.budget.projected_total_dbs > AGY_HARD_CONVERSATION_LIMIT:
+        if plan.budget.max_total_dbs is not None and plan.budget.projected_total_dbs > plan.budget.max_total_dbs:
             print(
                 f"\n[BLOCKED] 迁移后磁盘 .db 总数将达到 {plan.budget.projected_total_dbs}，"
-                f"超过 Antigravity 硬上限 {AGY_HARD_CONVERSATION_LIMIT}！已拒绝写入。",
+                f"超过配置的上限 {plan.budget.max_total_dbs}！已拒绝写入。",
                 file=sys.stderr,
             )
             return 2
@@ -324,8 +346,13 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             tid: subagent_display_role(st)
             for tid, st in plan.all_subagent_threads.items()
         }
+        existing_disk_sub_cids = {
+            cid
+            for cid, meta in manifest.get("conversations", {}).items()
+            if meta.get("is_subagent") and cid in existing_disk_cids
+        }
         separate_subagent_ids: set[str] = (
-            {t.id for t in plan.selected_threads if t.is_thread_spawn}
+            ({t.id for t in plan.selected_threads if t.is_thread_spawn} | existing_disk_sub_cids)
             if plan.subagent_mode == "separate"
             else set()
         )
@@ -355,6 +382,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         writer.open()
 
         migrated_cids: List[str] = []
+        created_count = 0
+        mode_upgraded_count = 0
+        updated_count = 0
         skipped_existing = 0
         skipped_empty_after_map = 0
         total_steps = 0
@@ -362,10 +392,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         total_inlined_subs = 0
         errors: List[str] = []
 
-        # Track original manifest CIDs so previously migrated threads deleted by the user from the
-        # sidebar are NOT mistaken for native agy UUID conflicts when we prune stale manifest entries.
         manifest_convos = manifest.setdefault("conversations", {})
-        orig_manifest_cids = set(manifest_convos.keys())
         for stale_cid in [cid for cid in list(manifest_convos.keys()) if cid not in existing_disk_cids]:
             manifest_convos.pop(stale_cid, None)
 
@@ -409,20 +436,11 @@ def cmd_migrate(args: argparse.Namespace) -> int:
                     skipped_empty_after_map += 1
                     skipped_empty_ids.add(thread.id)
                     continue
-                is_overwrite = False
-                if thread.id in manifest_convos and thread.id in existing_disk_cids:
-                    prev_ts = manifest_convos[thread.id].get("updated_at_ms", 0)
-                    if not (args.update_existing and (args.force_update or thread.updated_at_ms > prev_ts)):
-                        skipped_existing += 1
-                        continue
-                    is_overwrite = True
-                elif thread.id in existing_any_cids and thread.id not in orig_manifest_cids:
-                    # Native agy conversation with same UUID — never overwrite!
+                action = plan.thread_actions.get(thread.id, "create")
+                if action in ("skip_migrated", "skip_native"):
                     skipped_existing += 1
                     continue
-                elif thread.id in existing_disk_cids:
-                    skipped_existing += 1
-                    continue
+                is_overwrite = action in ("overwrite_mode_upgrade", "overwrite_update")
 
                 res = plan.thread_resolutions[thread.id]
                 try:
@@ -468,6 +486,12 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
                     writer.write_conversation(mapped, is_overwrite=is_overwrite)
                     migrated_cids.append(thread.id)
+                    if action == "overwrite_mode_upgrade":
+                        mode_upgraded_count += 1
+                    elif action == "overwrite_update":
+                        updated_count += 1
+                    else:
+                        created_count += 1
                     total_steps += len(mapped.steps)
                     total_assets += len(mapped.assets)
                     total_inlined_subs += len(inline_sub_map)
@@ -501,19 +525,30 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     final_disk_dbs = len(load_existing_agy_disk_conversation_ids(agy_paths))
     print(f"\n=== 迁移完成 ({elapsed:.2f}s) ===")
     print(
-        f"  写入会话数: {len(migrated_cids)} (总 steps={total_steps}, "
-        f"提取图片/产物={total_assets}, 内联子代理={total_inlined_subs})"
+        f"  写入会话数: {len(migrated_cids)} (新增 {created_count}, 模式升级覆写 {mode_upgraded_count}, "
+        f"增量更新 {updated_count}; 总 steps={total_steps}, 提取图片/产物={total_assets}, 内联子代理={total_inlined_subs})"
     )
     print(f"  跳过已存在: {skipped_existing} | 跳过无内容: {skipped_empty_after_map} | 错误: {len(errors)}")
-    print(f"  当前磁盘总 .db: {final_disk_dbs}/{AGY_HARD_CONVERSATION_LIMIT} (剩余槽位 {max(0, AGY_HARD_CONVERSATION_LIMIT - final_disk_dbs)})")
+    if plan.budget.max_total_dbs is not None:
+        print(
+            f"  当前磁盘总 .db: {final_disk_dbs}/{plan.budget.max_total_dbs} "
+            f"(余量 {max(0, plan.budget.max_total_dbs - final_disk_dbs)})"
+        )
+    else:
+        print(f"  当前磁盘总 .db: {final_disk_dbs}")
     print(f"  本次回滚快照: {backup.backup_dir}")
     print(f"  回滚命令: python3 -m codex_2_agy rollback --backup-dir {backup.backup_dir}")
 
     if not args.no_verify and migrated_cids:
         print("\n=== 自动完整性校验 ===")
-        rep = verify_agy_target(agy_paths, only_cids=migrated_cids)
+        rep = verify_agy_target(
+            agy_paths,
+            only_cids=migrated_cids,
+            max_total_dbs=plan.budget.max_total_dbs,
+        )
+        cap_suffix = f"/{plan.budget.max_total_dbs}" if plan.budget.max_total_dbs is not None else ""
         print(
-            f"  磁盘 .db={rep.disk_db_count}/{AGY_HARD_CONVERSATION_LIMIT}, 校验项目={rep.checked_projects}, "
+            f"  磁盘 .db={rep.disk_db_count}{cap_suffix}, 校验项目={rep.checked_projects}, "
             f"会话={rep.checked_conversations}, steps={rep.checked_steps}, "
             f"mtime校验={rep.checked_mtimes}, 媒体文件={rep.checked_media_files}, FTS行={rep.fts_rows}"
         )
@@ -533,9 +568,11 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     agy_paths = resolve_agy_paths(args)
-    rep = verify_agy_target(agy_paths, only_cids=args.only)
+    max_total = getattr(args, "max_total", None)
+    rep = verify_agy_target(agy_paths, only_cids=args.only, max_total_dbs=max_total)
+    cap_suffix = f"/{max_total}" if max_total is not None else ""
     print(
-        f"校验结果: disk_dbs={rep.disk_db_count}/{AGY_HARD_CONVERSATION_LIMIT}, "
+        f"校验结果: disk_dbs={rep.disk_db_count}{cap_suffix}, "
         f"projects={rep.checked_projects}, conversations={rep.checked_conversations}, "
         f"steps={rep.checked_steps}, mtimes={rep.checked_mtimes}, "
         f"media={rep.checked_media_files}, fts_rows={rep.fts_rows}"
@@ -641,7 +678,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 only=[args.thread_id],
                 project=None,
                 limit=None,
-                reserve_slots=0,
+                reserve_slots=None,
                 max_total=None,
                 update_existing=False,
                 force_update=False,
@@ -686,21 +723,21 @@ def _add_filter_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--subagent-mode",
         choices=SUBAGENT_MODES,
-        default="inline",
-        help="Subagent 处理策略：inline（默认，内联折叠到父会话并存档至 brain/<父id>/subagents/，占 0 槽位）、separate（独立建 .db，计入 500 上限）、skip（跳过子代理）",
+        default=DEFAULT_SUBAGENT_MODE,
+        help="Subagent 处理策略：separate（默认，独立建原生 .db，支持点击展开且不占侧边栏）、inline（内联折叠到父会话并存档至 brain/<父id>/subagents/）、skip（跳过子代理）",
     )
     p.add_argument("--no-subagents", action="store_true", help="等价于 --subagent-mode skip")
-    p.add_argument(
-        "--reserve-slots",
-        type=int,
-        default=DEFAULT_RESERVE_SLOTS,
-        help=f"在 Antigravity {AGY_HARD_CONVERSATION_LIMIT} 会话硬上限中预留给原生会话的槽位数（默认 {DEFAULT_RESERVE_SLOTS}）",
-    )
     p.add_argument(
         "--max-total",
         type=int,
         default=None,
-        help=f"自定义迁移后总 .db 上限（不得超过 {AGY_HARD_CONVERSATION_LIMIT}；设置后优先于 --reserve-slots）",
+        help="可选：手动限制迁移后磁盘总 .db 数量上限（默认不限制；设置后按时间倒序截断并拦截超限写入）",
+    )
+    p.add_argument(
+        "--reserve-slots",
+        type=int,
+        default=None,
+        help=f"可选（旧版 Antigravity < 2.39 兼容）：在旧版 {AGY_HARD_CONVERSATION_LIMIT} 会话上限中预留给原生会话的槽位数（默认不启用上限）",
     )
     p.add_argument("--include-guardian", action="store_true", help="包含 Guardian 风控审查子线程")
     p.add_argument("--include-exec", action="store_true", help="包含 codex exec 一次性测试线程")
@@ -719,16 +756,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_plan = sub.add_parser("plan", help="只读预览槽位预算、项目合并与会话迁移计划（不写任何文件）")
+    p_plan = sub.add_parser("plan", help="只读预览项目合并与会话迁移计划（不写任何文件）")
     _add_common_flags(p_plan)
     _add_filter_flags(p_plan)
     p_plan.set_defaults(func=cmd_plan)
 
-    p_mig = sub.add_parser("migrate", help="执行迁移（自动同步历史 mtime、受 500 槽位保护，备份存项目目录）")
+    p_mig = sub.add_parser("migrate", help="执行迁移（默认原生 separate Subagent、同步历史 mtime、备份存项目目录）")
     _add_common_flags(p_mig)
     _add_filter_flags(p_mig)
     p_mig.add_argument("--dry-run", action="store_true", help="仅演练，不写盘")
-    p_mig.add_argument("--all-projects", action="store_true", help="即使按槽位截断或筛选也同步合并所有项目")
+    p_mig.add_argument("--all-projects", action="store_true", help="即使按上限截断或筛选也同步合并所有项目")
     p_mig.add_argument("--force-update", action="store_true", help="配合 --update-existing 强制重迁已迁移会话")
     p_mig.add_argument("--skip-rollout-enrichment", action="store_true", help="不解压 rollout（更快，但不会还原过期图片和 token 统计）")
     p_mig.add_argument("--no-verify", action="store_true", help="跳过迁移后的自动完整性校验")
@@ -739,9 +776,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mig.set_defaults(func=cmd_migrate)
 
-    p_ver = sub.add_parser("verify", help="校验 Antigravity 目录中项目、SQLite、mtime、500 上限、Protobuf、FTS5 与媒体完整性")
+    p_ver = sub.add_parser("verify", help="校验 Antigravity 目录中项目、SQLite、mtime、Protobuf、配对、FTS5 与媒体完整性")
     _add_common_flags(p_ver)
     p_ver.add_argument("--only", nargs="+", default=None, help="仅校验指定会话 UUID")
+    p_ver.add_argument("--max-total", type=int, default=None, help="可选：校验磁盘总 .db 数不超过指定上限")
     p_ver.set_defaults(func=cmd_verify)
 
     p_clean = sub.add_parser("clean-orphans", help="清理无对应 .db 的孤儿索引/锁文件，并将旧版备份移出 ~/.gemini/antigravity/")
