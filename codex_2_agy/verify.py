@@ -8,7 +8,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .agy_proto import (
     OUTSIDE_OF_PROJECT_ID,
@@ -43,6 +43,37 @@ class VerificationReport:
     @property
     def ok(self) -> bool:
         return len(self.errors) == 0
+
+
+def _extract_generic_agent_refs(pfields: List[Tuple[int, int, Any]]) -> List[str]:
+    """Extract target conversation IDs referenced by AgentRef in StepRenderInfo."""
+    refs: List[str] = []
+    try:
+        for f, _wt, v in pfields:
+            if f != 140 or not isinstance(v, bytes):
+                continue
+            for gf, _gwt, gv in decode_fields(v):
+                if gf != 2 or not isinstance(gv, bytes):
+                    continue
+                for resf, _reswt, resv in decode_fields(gv):
+                    if resf != 3 or not isinstance(resv, bytes):
+                        continue
+                    for rf, _rwt, rv in decode_fields(resv):
+                        if rf == 9 and isinstance(rv, bytes):  # title_parts -> field 5: AgentRef
+                            for tf, _twt, tv in decode_fields(rv):
+                                if tf == 5 and isinstance(tv, bytes):
+                                    for af, _awt, av in decode_fields(tv):
+                                        if af == 1 and isinstance(av, bytes):
+                                            refs.append(av.decode("utf-8", "replace"))
+                        elif rf == 10 and isinstance(rv, bytes):  # content_blocks -> field 4: AgentRef
+                            for cf, _cwt, cv in decode_fields(rv):
+                                if cf == 4 and isinstance(cv, bytes):
+                                    for af, _awt, av in decode_fields(cv):
+                                        if af == 1 and isinstance(av, bytes):
+                                            refs.append(av.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    return refs
 
 
 def verify_agy_target(
@@ -248,6 +279,15 @@ def verify_agy_target(
                             )
                     else:
                         rep.errors.append(f"{cid}.db step {idx} orphan GENERIC step without preceding PLANNER_RESPONSE tool_call")
+
+                    # Verify AgentRef targets exist on disk (no "Conversation unavailable" dead links)
+                    for target_cid in _extract_generic_agent_refs(pfields):
+                        if target_cid not in disk_cids:
+                            msg = f"{cid}.db step {idx} dangling AgentRef to missing conversation {target_cid}"
+                            if only_cids is not None:
+                                rep.errors.append(msg)
+                            else:
+                                rep.warnings.append(msg)
                 else:
                     if expected_tool_ids:
                         rep.errors.append(

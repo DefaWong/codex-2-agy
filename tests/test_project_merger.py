@@ -310,6 +310,46 @@ class TestProjectMerger(unittest.TestCase):
         self.assertEqual(plan_big_cap.budget.max_total_dbs, 1200)
         self.assertEqual(plan_big_cap.budget.available_new_slots, 1200 - len(existing_disk))
 
+    def test_aborted_turn_with_zero_items_treated_as_empty(self) -> None:
+        root_t = _thread("root-1", updated_at_ms=5000, created_at_ms=4000)
+        sub_aborted = _thread(
+            "sub-aborted",
+            source_kind="subagent_spawn",
+            parent_thread_id="root-1",
+            nesting_depth=1,
+            has_user_event=False,
+            preview="",
+            first_user_message="",
+            title="",
+        )
+        sub_rollout_only = _thread(
+            "sub-rollout-only",
+            source_kind="subagent_spawn",
+            parent_thread_id="root-1",
+            nesting_depth=1,
+            has_user_event=False,
+            preview="Inspect config file",
+            first_user_message="",
+        )
+        turn_counts = {
+            "root-1": (1, 2),
+            "sub-aborted": (1, 0),  # Started a turn then aborted before emitting any item
+            "sub-rollout-only": (0, 0),
+        }
+        plan = build_migration_plan(
+            codex_projects=[],
+            codex_threads=[root_t, sub_aborted, sub_rollout_only],
+            global_state=CodexGlobalState(),
+            existing_agy_projects={},
+            thread_turn_counts=turn_counts,
+        )
+        selected_ids = [t.id for t in plan.selected_threads]
+        self.assertIn("root-1", selected_ids)
+        self.assertIn("sub-rollout-only", selected_ids)
+        self.assertNotIn("sub-aborted", selected_ids)
+        self.assertEqual(plan.skipped_counts["empty"], 1)
+        self.assertEqual(plan.budget.planned_new_dbs, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

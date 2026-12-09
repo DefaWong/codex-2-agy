@@ -737,6 +737,99 @@ class TestEndToEnd(unittest.TestCase):
             finally:
                 wconn.close()
 
+    def test_empty_subagents_never_leave_dangling_agent_ref_and_verifier_catches_dangling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_a = root / "repos" / "repo-a"
+            repo_b = root / "repos" / "repo-b"
+            repo_c = root / "repos" / "repo-c"
+            for p in (repo_a, repo_b, repo_c):
+                p.mkdir(parents=True, exist_ok=True)
+            codex_home = root / "codex_home"
+            agy_home = root / "agy_home"
+            ids = _build_synthetic_codex(codex_home, repo_a, repo_b, repo_c)
+            _seed_existing_agy(agy_home, repo_a, ids["conflict"])
+            paths = AgyPaths.custom(agy_home)
+
+            # Seed two empty subagents attached to ids["root"]:
+            # 1. sub_aborted: turns=1, items=0, has_user_event=0, preview='' (filtered at plan time)
+            # 2. sub_zero_steps: preview non-empty (passes plan) but rollout has only turn_aborted -> 0 mapped steps
+            tid_aborted = "eeeeeeee-5555-4555-8555-555555555555"
+            tid_zero_steps = "ffffffff-6666-4666-8666-666666666666"
+            sessions_dir = codex_home / "sessions" / "2026" / "10" / "01"
+            rollout_zero = sessions_dir / f"rollout-2026-10-01T10-00-08-{tid_zero_steps}.jsonl"
+            rollout_zero.write_text(
+                json.dumps({"timestamp": "2026-10-01T10:00:08Z", "type": "session_meta", "payload": {"id": tid_zero_steps}})
+                + "\n"
+                + json.dumps({"timestamp": "2026-10-01T10:00:09Z", "type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            sconn = sqlite3.connect(str(codex_home / "state_5.sqlite"))
+            for child_id, rpath, preview, apath in (
+                (tid_aborted, "", "", "/root/aborted_check"),
+                (tid_zero_steps, str(rollout_zero), "Aborted before steps", "/root/zero_step_check"),
+            ):
+                src = json.dumps({
+                    "subagent": {
+                        "thread_spawn": {
+                            "parent_thread_id": ids["root"],
+                            "depth": 1,
+                            "agent_path": apath,
+                            "agent_nickname": "Worker",
+                            "agent_role": None,
+                        }
+                    }
+                })
+                sconn.execute(
+                    """
+                    INSERT INTO threads VALUES
+                    (?, ?, 1760000005, 1760000008, 1760000005000, 1760000008000, ?, ?, '', NULL, ?, '', 0, 0, 0, 0, 'gpt-5.3-codex', NULL, 'main', NULL, NULL, 'Worker', NULL, ?)
+                    """,
+                    (child_id, rpath, src, str(repo_b), preview, apath),
+                )
+            sconn.commit()
+            sconn.close()
+
+            hconn = sqlite3.connect(str(codex_home / "thread_history_1.sqlite"))
+            hconn.execute("INSERT INTO thread_turns VALUES (?, 'ab1', 1, 'interrupted', 1760000005, 1760000008, 3000)", (tid_aborted,))
+            hconn.executemany(
+                "INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        ids["root"], "t1", "sa_act_1", "subAgentActivity", 5, 1760000005000, 1760000005000, 1760000008000,
+                        json.dumps({"type": "subAgentActivity", "kind": "interrupted", "agentThreadId": tid_aborted, "agentPath": "/root/aborted_check"}),
+                    ),
+                    (
+                        ids["root"], "t1", "sa_act_2", "subAgentActivity", 6, 1760000008000, 1760000008000, 1760000009000,
+                        json.dumps({"type": "subAgentActivity", "kind": "interrupted", "agentThreadId": tid_zero_steps, "agentPath": "/root/zero_step_check"}),
+                    ),
+                ],
+            )
+            hconn.commit()
+            hconn.close()
+
+            # Migrate in default separate mode: neither empty subagent should be written AND root must have 0 dangling AgentRefs
+            rc = cli_main(["migrate", "--codex-home", str(codex_home), "--agy-home", str(agy_home)])
+            self.assertEqual(rc, 0)
+            self.assertTrue((paths.conversations_dir / f"{ids['sub1']}.db").exists())
+            self.assertFalse((paths.conversations_dir / f"{tid_aborted}.db").exists())
+            self.assertFalse((paths.conversations_dir / f"{tid_zero_steps}.db").exists())
+
+            rep = verify_agy_target(paths, only_cids=[ids["root"], ids["sub1"], ids["standalone"]])
+            self.assertTrue(rep.ok, f"verify errors: {rep.errors}")
+            self.assertEqual(rep.warnings, [])
+
+            # If a valid separate subagent .db is later removed, verifier catches the dangling AgentRef
+            (paths.conversations_dir / f"{ids['sub1']}.db").unlink()
+            rep_err = verify_agy_target(paths, only_cids=[ids["root"]])
+            self.assertFalse(rep_err.ok)
+            self.assertTrue(any("dangling AgentRef" in e and ids["sub1"] in e for e in rep_err.errors))
+
+            rep_full = verify_agy_target(paths)
+            self.assertTrue(any("dangling AgentRef" in w and ids["sub1"] in w for w in rep_full.warnings))
+
 
 if __name__ == "__main__":
     unittest.main()

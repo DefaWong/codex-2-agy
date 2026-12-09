@@ -351,8 +351,17 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             for cid, meta in manifest.get("conversations", {}).items()
             if meta.get("is_subagent") and cid in existing_disk_cids
         }
+        planned_separate_sub_cids = {
+            t.id
+            for t in plan.selected_threads
+            if t.is_thread_spawn
+            and (
+                plan.thread_actions.get(t.id, "create") not in ("skip_migrated", "skip_native")
+                or t.id in existing_disk_cids
+            )
+        }
         separate_subagent_ids: set[str] = (
-            ({t.id for t in plan.selected_threads if t.is_thread_spawn} | existing_disk_sub_cids)
+            (planned_separate_sub_cids | existing_disk_sub_cids)
             if plan.subagent_mode == "separate"
             else set()
         )
@@ -429,92 +438,213 @@ def cmd_migrate(args: argparse.Namespace) -> int:
                 writer.update_projects_order(ordered_new)
 
             # 2. Migrate selected conversations
+            # In separate mode, map child subagents deepest-first per root tree BEFORE mapping their
+            # parent so any subagent that maps to 0 steps (or fails) is pruned from
+            # separate_subagent_ids and never leaves a dangling AgentRef in its parent.
             total_to_process = len(plan.selected_threads)
+            processed_count = 0
             skipped_empty_ids: set[str] = set()
-            for idx_num, thread in enumerate(plan.selected_threads, start=1):
-                if thread.is_thread_spawn and thread.parent_thread_id in skipped_empty_ids:
-                    skipped_empty_after_map += 1
-                    skipped_empty_ids.add(thread.id)
-                    continue
-                action = plan.thread_actions.get(thread.id, "create")
-                if action in ("skip_migrated", "skip_native"):
-                    skipped_existing += 1
-                    continue
-                is_overwrite = action in ("overwrite_mode_upgrade", "overwrite_update")
 
+            def _bump_progress() -> None:
+                nonlocal processed_count
+                processed_count += 1
+                if processed_count % 50 == 0 or processed_count == total_to_process:
+                    print(
+                        f"  进度: {processed_count}/{total_to_process} "
+                        f"(已写入 {len(migrated_cids)}, steps={total_steps}, "
+                        f"assets={total_assets}, inlined_subs={total_inlined_subs})"
+                    )
+
+            def _map_thread(thread: Any) -> tuple[Any, Dict[str, InlineSubagentSummary]]:
                 res = plan.thread_resolutions[thread.id]
-                try:
-                    history = reader.load_thread_history(
-                        thread,
-                        parse_rollout=not args.skip_rollout_enrichment,
-                    )
+                history = reader.load_thread_history(
+                    thread,
+                    parse_rollout=not args.skip_rollout_enrichment,
+                )
+                inline_sub_map: Dict[str, InlineSubagentSummary] = {}
+                if plan.subagent_mode == "inline" and not thread.is_thread_spawn:
+                    for sub_t in plan.inline_subagents_by_root.get(thread.id, []):
+                        try:
+                            sub_hist = reader.load_thread_history(
+                                sub_t,
+                                parse_rollout=not args.skip_rollout_enrichment,
+                            )
+                            inline_sub_map[sub_t.id] = build_inline_subagent_summary(sub_t, sub_hist)
+                        except Exception as sub_exc:
+                            print(
+                                f"  [WARN] 内联子代理 {sub_t.id} 解析失败（已降级为标题摘要）: {sub_exc}",
+                                file=sys.stderr,
+                            )
+                mapped = map_codex_thread(
+                    thread,
+                    history,
+                    project_id=res.project_id,
+                    project_name=res.project_name,
+                    workspaces=res.workspaces,
+                    agy_paths=agy_paths,
+                    codex_home=codex_home,
+                    root_conversation_id=res.root_conversation_id,
+                    subagent_roles=subagent_roles,
+                    subagent_mode=plan.subagent_mode,
+                    separate_subagent_ids=separate_subagent_ids,
+                    inline_subagents=inline_sub_map,
+                )
+                return mapped, inline_sub_map
 
-                    # In inline mode, load child subagent histories & summarize into parent brain/subagents/
-                    inline_sub_map: Dict[str, InlineSubagentSummary] = {}
-                    if plan.subagent_mode == "inline" and not thread.is_thread_spawn:
-                        for sub_t in plan.inline_subagents_by_root.get(thread.id, []):
-                            try:
-                                sub_hist = reader.load_thread_history(
-                                    sub_t,
-                                    parse_rollout=not args.skip_rollout_enrichment,
-                                )
-                                inline_sub_map[sub_t.id] = build_inline_subagent_summary(sub_t, sub_hist)
-                            except Exception as sub_exc:
-                                print(
-                                    f"  [WARN] 内联子代理 {sub_t.id} 解析失败（已降级为标题摘要）: {sub_exc}",
-                                    file=sys.stderr,
-                                )
+            def _write_mapped(thread: Any, action: str, mapped: Any, inlined_count: int) -> None:
+                nonlocal created_count, mode_upgraded_count, updated_count
+                nonlocal total_steps, total_assets, total_inlined_subs
+                is_overwrite = action in ("overwrite_mode_upgrade", "overwrite_update")
+                res = plan.thread_resolutions[thread.id]
+                writer.write_conversation(mapped, is_overwrite=is_overwrite)
+                migrated_cids.append(thread.id)
+                if action == "overwrite_mode_upgrade":
+                    mode_upgraded_count += 1
+                elif action == "overwrite_update":
+                    updated_count += 1
+                else:
+                    created_count += 1
+                total_steps += len(mapped.steps)
+                total_assets += len(mapped.assets)
+                total_inlined_subs += inlined_count
+                manifest_convos[thread.id] = {
+                    "updated_at_ms": thread.updated_at_ms,
+                    "last_modified_ms": mapped.last_modified_ms,
+                    "step_count": len(mapped.steps),
+                    "asset_count": len(mapped.assets),
+                    "inlined_subagents": inlined_count,
+                    "subagent_mode": plan.subagent_mode,
+                    "project_id": res.project_id,
+                    "is_subagent": thread.is_thread_spawn,
+                    "migrated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _bump_progress()
 
-                    mapped = map_codex_thread(
-                        thread,
-                        history,
-                        project_id=res.project_id,
-                        project_name=res.project_name,
-                        workspaces=res.workspaces,
-                        agy_paths=agy_paths,
-                        codex_home=codex_home,
-                        root_conversation_id=res.root_conversation_id,
-                        subagent_roles=subagent_roles,
-                        subagent_mode=plan.subagent_mode,
-                        separate_subagent_ids=separate_subagent_ids,
-                        inline_subagents=inline_sub_map,
-                    )
-                    if not mapped.steps and not args.include_empty:
-                        skipped_empty_after_map += 1
-                        skipped_empty_ids.add(thread.id)
+            def _mark_subtree_unavailable(start_id: str, pool: List[Any]) -> None:
+                queue = [start_id]
+                while queue:
+                    pid = queue.pop()
+                    separate_subagent_ids.discard(pid)
+                    skipped_empty_ids.add(pid)
+                    for child in pool:
+                        if child.parent_thread_id == pid and child.id not in skipped_empty_ids:
+                            queue.append(child.id)
+
+            selected_roots = [t for t in plan.selected_threads if not t.is_thread_spawn]
+            selected_subs = [t for t in plan.selected_threads if t.is_thread_spawn]
+            selected_root_ids = {t.id for t in selected_roots}
+            subs_by_root: Dict[str, List[Any]] = {}
+            explicit_only_subs: List[Any] = []
+            for sub_t in selected_subs:
+                rid = plan.thread_resolutions[sub_t.id].root_conversation_id
+                if rid in selected_root_ids:
+                    subs_by_root.setdefault(rid, []).append(sub_t)
+                else:
+                    explicit_only_subs.append(sub_t)
+
+            for root_t in selected_roots:
+                r_subs = subs_by_root.get(root_t.id, []) if plan.subagent_mode == "separate" else []
+                pending_subs: List[tuple[Any, str, Any]] = []
+
+                # Map separate subagents deepest-first so empty/failed children are removed from
+                # separate_subagent_ids before mapping their parent subagent or root thread.
+                for sub_t in sorted(r_subs, key=lambda x: (-x.nesting_depth, x.created_at_ms, x.id)):
+                    s_action = plan.thread_actions.get(sub_t.id, "create")
+                    if s_action in ("skip_migrated", "skip_native"):
+                        skipped_existing += 1
+                        _bump_progress()
                         continue
+                    try:
+                        mapped_s, _ = _map_thread(sub_t)
+                        if not mapped_s.steps and not args.include_empty:
+                            _mark_subtree_unavailable(sub_t.id, r_subs)
+                            skipped_empty_after_map += 1
+                            _bump_progress()
+                            continue
+                        pending_subs.append((sub_t, s_action, mapped_s))
+                    except Exception as exc:
+                        _mark_subtree_unavailable(sub_t.id, r_subs)
+                        errors.append(f"{sub_t.id}: {exc}")
+                        print(f"  [ERROR] 迁移 {sub_t.id} 失败: {exc}", file=sys.stderr)
+                        _bump_progress()
 
-                    writer.write_conversation(mapped, is_overwrite=is_overwrite)
-                    migrated_cids.append(thread.id)
-                    if action == "overwrite_mode_upgrade":
-                        mode_upgraded_count += 1
-                    elif action == "overwrite_update":
-                        updated_count += 1
-                    else:
-                        created_count += 1
-                    total_steps += len(mapped.steps)
-                    total_assets += len(mapped.assets)
-                    total_inlined_subs += len(inline_sub_map)
-                    manifest_convos[thread.id] = {
-                        "updated_at_ms": thread.updated_at_ms,
-                        "last_modified_ms": mapped.last_modified_ms,
-                        "step_count": len(mapped.steps),
-                        "asset_count": len(mapped.assets),
-                        "inlined_subagents": len(inline_sub_map),
-                        "subagent_mode": plan.subagent_mode,
-                        "project_id": res.project_id,
-                        "is_subagent": thread.is_thread_spawn,
-                        "migrated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    if idx_num % 50 == 0 or idx_num == total_to_process:
-                        print(
-                            f"  进度: {idx_num}/{total_to_process} "
-                            f"(已写入 {len(migrated_cids)}, steps={total_steps}, "
-                            f"assets={total_assets}, inlined_subs={total_inlined_subs})"
-                        )
+                # Map & write the root thread itself
+                r_action = plan.thread_actions.get(root_t.id, "create")
+                root_ok = True
+                if r_action in ("skip_migrated", "skip_native"):
+                    skipped_existing += 1
+                    _bump_progress()
+                else:
+                    try:
+                        mapped_r, inline_sub_map = _map_thread(root_t)
+                        if not mapped_r.steps and not args.include_empty:
+                            skipped_empty_after_map += 1
+                            skipped_empty_ids.add(root_t.id)
+                            _bump_progress()
+                            root_ok = False
+                        else:
+                            _write_mapped(root_t, r_action, mapped_r, len(inline_sub_map))
+                    except Exception as exc:
+                        errors.append(f"{root_t.id}: {exc}")
+                        print(f"  [ERROR] 迁移 {root_t.id} 失败: {exc}", file=sys.stderr)
+                        _bump_progress()
+                        if r_action == "create":
+                            root_ok = False
+
+                # Write validated subagents of this root in ascending nesting_depth order
+                for sub_t, s_action, mapped_s in sorted(
+                    pending_subs,
+                    key=lambda item: (item[0].nesting_depth, item[0].created_at_ms, item[0].id),
+                ):
+                    if not root_ok or sub_t.id in skipped_empty_ids or sub_t.parent_thread_id in skipped_empty_ids:
+                        skipped_empty_after_map += 1
+                        skipped_empty_ids.add(sub_t.id)
+                        _bump_progress()
+                        continue
+                    try:
+                        _write_mapped(sub_t, s_action, mapped_s, 0)
+                    except Exception as exc:
+                        errors.append(f"{sub_t.id}: {exc}")
+                        print(f"  [ERROR] 迁移 {sub_t.id} 失败: {exc}", file=sys.stderr)
+                        _bump_progress()
+
+            # Handle any --only subagents whose root was not in selected_roots
+            pending_explicit: List[tuple[Any, str, Any]] = []
+            for sub_t in sorted(explicit_only_subs, key=lambda x: (-x.nesting_depth, x.created_at_ms, x.id)):
+                s_action = plan.thread_actions.get(sub_t.id, "create")
+                if s_action in ("skip_migrated", "skip_native"):
+                    skipped_existing += 1
+                    _bump_progress()
+                    continue
+                try:
+                    mapped_s, _ = _map_thread(sub_t)
+                    if not mapped_s.steps and not args.include_empty:
+                        _mark_subtree_unavailable(sub_t.id, explicit_only_subs)
+                        skipped_empty_after_map += 1
+                        _bump_progress()
+                        continue
+                    pending_explicit.append((sub_t, s_action, mapped_s))
                 except Exception as exc:
-                    errors.append(f"{thread.id}: {exc}")
-                    print(f"  [ERROR] 迁移 {thread.id} 失败: {exc}", file=sys.stderr)
+                    _mark_subtree_unavailable(sub_t.id, explicit_only_subs)
+                    errors.append(f"{sub_t.id}: {exc}")
+                    print(f"  [ERROR] 迁移 {sub_t.id} 失败: {exc}", file=sys.stderr)
+                    _bump_progress()
+
+            for sub_t, s_action, mapped_s in sorted(
+                pending_explicit,
+                key=lambda item: (item[0].nesting_depth, item[0].created_at_ms, item[0].id),
+            ):
+                if sub_t.id in skipped_empty_ids or sub_t.parent_thread_id in skipped_empty_ids:
+                    skipped_empty_after_map += 1
+                    skipped_empty_ids.add(sub_t.id)
+                    _bump_progress()
+                    continue
+                try:
+                    _write_mapped(sub_t, s_action, mapped_s, 0)
+                except Exception as exc:
+                    errors.append(f"{sub_t.id}: {exc}")
+                    print(f"  [ERROR] 迁移 {sub_t.id} 失败: {exc}", file=sys.stderr)
+                    _bump_progress()
         finally:
             writer.close()
 

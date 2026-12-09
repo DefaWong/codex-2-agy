@@ -549,8 +549,8 @@ def build_migration_plan(
     all_subagent_threads: Dict[str, CodexThread] = {t.id: t for t in codex_threads if t.is_thread_spawn}
 
     def _is_empty_thread(t: CodexThread) -> bool:
-        turns_cnt, items_cnt = thread_turn_counts.get(t.id, (0, 0))
-        return turns_cnt == 0 and items_cnt == 0 and not t.has_user_event and not t.preview
+        _turns_cnt, items_cnt = thread_turn_counts.get(t.id, (0, 0))
+        return items_cnt == 0 and not t.has_user_event and not t.preview
 
     def _thread_action_kind(t: CodexThread, *, has_child_subagents: bool = False) -> str:
         """Classify a thread relative to current Antigravity disk DBs and migration manifest.
