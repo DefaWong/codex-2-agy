@@ -1,5 +1,7 @@
 # codex-2-agy
 
+**从 Antigravity 返回 Codex** 可使用本仓库提供的 [agy-2-codex 反向迁移工具](REVERSE.md)。先运行 `./agy-2-codex plan` 查看增量。以下为原来的正向迁移说明。
+
 无损、严格只读地将 **Codex（Codex App + Codex CLI，`~/.codex/`）** 的项目、历史会话（含 `.jsonl.zst` zstd 压缩日志与内嵌 Base64 截图）、子代理（Subagent）与全文搜索索引迁移到 **Antigravity（`agy`，`~/.gemini/`）**。
 
 ## 核心特性

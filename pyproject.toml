@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "codex-2-agy"
 version = "0.1.0"
-description = "Lossless, non-destructive migration tool from Codex (App/CLI) to Antigravity (agy)"
+description = "Local conversation and project migration between Codex and Antigravity"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -37,6 +37,7 @@ Issues = "https://github.com/DefaWong/codex-2-agy/issues"
 
 [project.scripts]
 codex-2-agy = "codex_2_agy.cli:main"
+agy-2-codex = "agy_2_codex.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["codex_2_agy*"]
+include = ["codex_2_agy*", "agy_2_codex*"]

@@ -1,5 +1,6 @@
 # Local migration backups & state (contains private conversation snapshots!)
 migration_state/
+migration_state_reverse/
 
 # Python caches & build artifacts
 __pycache__/
