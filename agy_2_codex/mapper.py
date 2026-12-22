@@ -18,6 +18,24 @@ from .reader import Conversation, Media, Step, many, one, string
 
 _MS = 1_000_000
 _SEC = 1_000_000_000
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+
+
+def map_agy_model_to_codex(model: str | None) -> str:
+    """Map an Antigravity model slug to its equivalent Codex tier model."""
+    raw = (model or "").strip()
+    if not raw:
+        return DEFAULT_CODEX_MODEL
+    lower = raw.lower()
+    if lower.startswith(("gpt-", "codex-")):
+        return raw
+    if "carbon" in lower or lower.startswith("claude-opus"):
+        return "gpt-6.2-astra"
+    if "hydrogen" in lower or "flash" in lower or lower.startswith("claude-haiku"):
+        return "gpt-6-luna"
+    if "neon" in lower or lower.startswith(("gemini", "claude-sonnet", "claude-")):
+        return "gpt-6.2-sol"
+    return raw
 
 
 @dataclass
@@ -27,6 +45,7 @@ class Mapped:
     items: list[dict] = field(default_factory=list)
     first_user: str = ""
     tokens: int = 0
+    model: str | None = None
     stats: Counter = field(default_factory=Counter)
     step_map: dict[int, list[str]] = field(default_factory=dict)
 
@@ -289,7 +308,7 @@ class _Builder:
             thread_id=self.conv.id, session_id=self.conv.root_id or self.conv.id,
             turn_id=self.turn["turn_id"], root_turn_id=self.turn["root_turn_id"],
             response_id=u.response_id or u.message_id or _id(self.conv.id, s.idx, "response"),
-            model=s.model or "unknown", usage=usage,
+            model=map_agy_model_to_codex(s.model), usage=usage,
             turn_token_usage=dict(self.turn_usage), thread_token_usage=dict(self.usage))
         self.emit(_end(s), self.latest_usage, "token_usage_record")
 
@@ -448,4 +467,5 @@ def map_conversation(conv: Conversation, steps: list[Step], *, cwd: str, assets:
     mapped.stats["turns"] = len(mapped.turns)
     mapped.stats["items"] = len(mapped.items)
     mapped.tokens = builder.usage["total_tokens"]
+    mapped.model = builder.latest_usage["model"] if builder.latest_usage else None
     return mapped

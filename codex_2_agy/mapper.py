@@ -109,6 +109,32 @@ MIME_TO_EXT = {
     "image/svg+xml": ".svg",
 }
 
+DEFAULT_AGY_MODEL = "gemini-4-neon"
+
+
+def map_codex_model_to_agy(model: Optional[str]) -> str:
+    """Map a Codex/OpenAI model slug to its equivalent Antigravity tier model."""
+    raw = (model or "").strip()
+    if not raw:
+        return DEFAULT_AGY_MODEL
+    lower = raw.lower()
+    if lower.startswith(("gemini-", "claude-")):
+        return raw
+    if lower.endswith("-astra") or "-astra-" in lower:
+        return "gemini-4-carbon"
+    if lower.endswith("-luna") or "-luna-" in lower:
+        return "gemini-4-hydrogen"
+    if (
+        lower.endswith("-sol")
+        or "-sol-" in lower
+        or lower.endswith("-terra")
+        or "-terra-" in lower
+        or lower == "gpt-5.5"
+        or lower.startswith(("gpt-", "codex-"))
+    ):
+        return "gemini-4-neon"
+    return raw
+
 
 def deterministic_uuid(kind: str, seed: str) -> str:
     return str(uuid.uuid5(CODEX_2_AGY_NS, f"{kind}:{seed}"))
@@ -1100,8 +1126,10 @@ def map_codex_thread(
         if not ulist:
             return None
         u = ulist.pop(0)
+        # Codex input_tokens includes cached_input_tokens; Antigravity records uncached input separately.
+        uncached_input = max(0, u.input_tokens - u.cached_input_tokens - u.cache_write_tokens)
         return UsageStats(
-            input_tokens=u.input_tokens,
+            input_tokens=uncached_input,
             output_tokens=u.output_tokens,
             cache_read_tokens=u.cached_input_tokens,
             cache_write_tokens=u.cache_write_tokens,
@@ -1170,7 +1198,8 @@ def map_codex_thread(
             body_field_number=20,
             body_bytes=body_bytes,
         )
-        model_name = history.augmentation.turn_models.get(pending_turn_id) or thread.model or ""
+        raw_model = history.augmentation.turn_models.get(pending_turn_id) or thread.model or ""
+        model_name = map_codex_model_to_agy(raw_model)
         t_entry: Dict[str, Any] = {
             "step_index": idx,
             "source": "MODEL",

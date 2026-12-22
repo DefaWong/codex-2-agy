@@ -238,7 +238,7 @@ class Writer:
                    updated_at=updated // 10**9, recency_at=recency // 10**9,
                    created_at_ms=created // 10**6, updated_at_ms=updated // 10**6, recency_at_ms=recency // 10**6,
                    name=title, title=mapped.first_user or title, preview=conv.preview or mapped.first_user or title,
-                   first_user_message=mapped.first_user, model=self.model, tokens_used=mapped.tokens,
+                   first_user_message=mapped.first_user, model=mapped.model or self.model, tokens_used=mapped.tokens,
                    git_branch=conv.git_branch or None, git_origin_url=origin, sandbox_policy='{"type":"read-only"}',
                    approval_mode="on-request", has_user_event=int(bool(mapped.first_user)), archived=int(conv.archived),
                    archived_at=updated // 10**9 if conv.archived else None, is_pinned=int(conv.pinned),

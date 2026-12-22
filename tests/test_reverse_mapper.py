@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from agy_2_codex.assets import AssetStore
-from agy_2_codex.mapper import map_conversation
+from agy_2_codex.mapper import map_agy_model_to_codex, map_conversation
 from agy_2_codex.reader import Conversation, Media, Step
 from codex_2_agy.agy_proto import (
     ToolCallSpec, UsageStats, encode_tool_file_edit, encode_tool_run_command,
@@ -64,6 +64,7 @@ class TestReverseMapper(unittest.TestCase):
         self.assertEqual(m.turns[-1]["rollout_end_ordinal"], len(m.events))
         self.assertEqual(m.turns[0]["duration_ms"], 3100)
         self.assertEqual(m.tokens, 8)
+        self.assertEqual(m.model, "gpt-6.2-sol")
         self.assertIn("test_call", m.step_map[1])
         self.assertEqual(m.step_map[2], ["test_call"])
         self.assertEqual(m.events[0]["timestamp"][-11:], ".123456789Z")
@@ -172,6 +173,28 @@ class TestReverseMapper(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected media"):
             self.mapped([step(0, 14, media=[Media(link, b"", "image/png", "", link.as_uri())])])
         self.assertFalse(self.codex.exists())
+
+    def test_model_mapping_in_usage_and_mapped_model(self):
+        self.assertEqual(map_agy_model_to_codex("gemini-4-neon-xhigh"), "gpt-6.2-sol")
+        self.assertEqual(map_agy_model_to_codex("gemini-4-neon-high"), "gpt-6.2-sol")
+        self.assertEqual(map_agy_model_to_codex("gemini-4-carbon-high"), "gpt-6.2-astra")
+        self.assertEqual(map_agy_model_to_codex("claude-opus-5-5-high"), "gpt-6.2-astra")
+        self.assertEqual(map_agy_model_to_codex("gemini-4-hydrogen-tiered-high"), "gpt-6-luna")
+        self.assertEqual(map_agy_model_to_codex("gpt-6.2-sol"), "gpt-6.2-sol")
+        self.assertEqual(map_agy_model_to_codex(""), "gpt-6.2-sol")
+
+        steps = [
+            step(0, 14, "hi"),
+            step(1, 15, "first", model="gemini-4-neon-xhigh",
+                 usage=UsageStats(input_tokens=10, cache_read_tokens=20, output_tokens=5)),
+            step(2, 14, "next"),
+            step(3, 15, "second", model="claude-opus-5-5-high",
+                 usage=UsageStats(input_tokens=15, cache_read_tokens=30, output_tokens=8)),
+        ]
+        m = self.mapped(steps)
+        turs = [e["payload"] for e in m.events if e["type"] == "token_usage_record"]
+        self.assertEqual([t["model"] for t in turs], ["gpt-6.2-sol", "gpt-6.2-astra"])
+        self.assertEqual(m.model, "gpt-6.2-astra")
 
     @unittest.skipUnless(os.environ.get("AGY_TEST_CODEX_BINARY"), "opt-in isolated native replay")
     def test_native_rollout_projection_from_empty_database(self):

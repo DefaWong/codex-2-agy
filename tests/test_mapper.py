@@ -33,6 +33,7 @@ from codex_2_agy.mapper import (
     clean_reasoning_parts,
     format_codex_assistant_text,
     format_codex_user_text,
+    map_codex_model_to_agy,
     map_codex_thread,
     parse_unified_diff,
 )
@@ -745,6 +746,65 @@ class TestMapper(unittest.TestCase):
             self.assertEqual(think2.count("**Planning final answer**"), 1)
             self.assertIn("**Checking QUIC edge case**", think2)
             self.assertIn("**Validating inline review comments**", think2)
+
+    def test_model_mapping_and_uncached_input_tokens(self) -> None:
+        self.assertEqual(map_codex_model_to_agy("gpt-6-astra"), "gemini-4-carbon")
+        self.assertEqual(map_codex_model_to_agy("gpt-6.2-astra"), "gemini-4-carbon")
+        self.assertEqual(map_codex_model_to_agy("gpt-5.6-sol"), "gemini-4-neon")
+        self.assertEqual(map_codex_model_to_agy("gpt-6.1-sol"), "gemini-4-neon")
+        self.assertEqual(map_codex_model_to_agy("gpt-5.6-terra"), "gemini-4-neon")
+        self.assertEqual(map_codex_model_to_agy("gpt-5.5"), "gemini-4-neon")
+        self.assertEqual(map_codex_model_to_agy("gpt-6-luna"), "gemini-4-hydrogen")
+        self.assertEqual(map_codex_model_to_agy(""), "gemini-4-neon")
+        self.assertEqual(map_codex_model_to_agy("gemini-4-neon"), "gemini-4-neon")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_paths = AgyPaths.custom(root / "agy")
+            items = [
+                CodexItem("turn-1", "u1", "userMessage", 1, 1000, 1000, 1000, {"type": "userMessage", "content": [{"type": "text", "text": "Check usage"}]}),
+                CodexItem("turn-1", "a1", "agentMessage", 2, 1200, 1200, 1200, {"type": "agentMessage", "text": "Done", "phase": "final_answer"}),
+            ]
+            aug = RolloutAugmentation(
+                turn_models={"turn-1": "gpt-6-astra"},
+                usages=[
+                    RolloutUsage(
+                        ordinal=1,
+                        turn_id="turn-1",
+                        response_id="resp-1",
+                        input_tokens=1200,
+                        cached_input_tokens=400,
+                        cache_write_tokens=0,
+                        output_tokens=350,
+                        reasoning_output_tokens=100,
+                    )
+                ],
+            )
+            mapped = map_codex_thread(
+                _make_thread(model="gpt-6-astra"),
+                ThreadHistoryData(turns=[], items=items, augmentation=aug),
+                project_id=OUTSIDE_OF_PROJECT_ID,
+                project_name="",
+                workspaces=[],
+                agy_paths=agy_paths,
+                codex_home=root,
+            )
+            planner_steps = [s for s in mapped.steps if s.step_type == STEP_TYPE_PLANNER_RESPONSE]
+            self.assertEqual(len(planner_steps), 1)
+            step = planner_steps[0]
+            assert step.transcript_entry is not None
+            self.assertEqual(step.transcript_entry["model"], "gemini-4-carbon")
+            self.assertEqual(step.transcript_entry["input_tokens"], 800)
+            self.assertEqual(step.transcript_entry["cache_read_tokens"], 400)
+            self.assertEqual(step.transcript_entry["output_tokens"], 350)
+
+            meta_fields = dict((f, v) for f, _wt, v in decode_fields(step.metadata_bytes))
+            usage_fields = dict((f, v) for f, _wt, v in decode_fields(meta_fields[9]))
+            self.assertEqual(usage_fields[2], 800)
+            self.assertEqual(usage_fields[5], 400)
+            self.assertEqual(usage_fields[3], 350)
+            self.assertEqual(usage_fields[9], 100)
+            self.assertEqual(usage_fields[10], 250)
 
 
 if __name__ == "__main__":
