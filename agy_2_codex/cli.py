@@ -13,10 +13,10 @@ import tempfile
 
 from .assets import AssetStore
 from .desktop import Desktop, OUTSIDE
-from .journal import check_offline, publish, rollback, stamp
+from .journal import check_offline, publish, rollback, stamp, verify_workspace_files
 from .reader import discover
 from .verify import BUNDLED, binary_version, replay, validate_native, validate_storage
-from .writer import Writer, databases, plan_projects, select, snapshot
+from .writer import Writer, databases, location, plan_projects, select, snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -44,8 +44,9 @@ def gather_originals(source, selected, inv):
     def add(path):
         name = path.relative_to(source).as_posix()
         if path.is_symlink():
-            if not path.resolve(strict=True).is_relative_to(source / "antigravity/brain"):
-                raise ValueError(f"External link in AGY data: {name}")
+            # Symlinks are inert metadata, never followed, copied or recreated.
+            # Replacing a link changes the tracked parent directory.
+            inv._source.track(path.parent)
             links[name] = os.readlink(path)
         elif path.is_file():
             originals[name] = path
@@ -57,8 +58,16 @@ def gather_originals(source, selected, inv):
             add(inv.projects[conv.project_id].path)
         for path in conv.dependencies():
             add(path)
-        for path in conv.brain_dir.rglob("*"):
-            add(path)
+        if conv.brain_dir.is_dir():
+            pending = [conv.brain_dir]
+            while pending:
+                directory = pending.pop()
+                inv._source.track(directory)
+                for path in directory.iterdir():
+                    if not path.is_symlink() and path.is_dir():
+                        pending.append(path)
+                    else:
+                        add(path)
     return originals, links
 
 
@@ -76,13 +85,22 @@ def convert(stage, home, source, conns, selected, version, desktop, report):
         steps_by_type.update(s.step_type for s in steps)
         mapped = map_conversation(conv, steps, cwd=cwd, assets=assets)
         entries[conv.id] = writer.write(conv, mapped, cwd, project)
+        # Keep evidence locations in the private ledger, without printing
+        # private messages, commands or file names to the terminal.
+        recovered = {s.idx: s.recovery for s in steps if s.recovery}
+        unresolved = {s.idx: len(s.missing_result_ids) for s in steps if s.missing_result_ids}
+        if recovered:
+            entries[conv.id]["cleared_steps"] = recovered
+        if unresolved:
+            entries[conv.id]["missing_tool_results"] = unresolved
         stats.update(mapped.stats)
     writer.finish()
     files = {rel: dict(sha256=assets.hashes[rel], mtime_ns=assets.mtimes[rel]) for rel in assets.files}
     for rel in files:
         if stamp(home / rel) is not None:
             raise ValueError(f"Destination asset already exists: {rel}")
-    report.update(steps=sum(steps_by_type.values()), tool_pairs=steps_by_type[132],
+    report.update(steps=sum(steps_by_type.values()), mapped_steps=stats["mapped_steps"],
+                  skipped_cleared=stats["cleared_skipped"], tool_pairs=stats["call_outputs"],
                   user_inputs=steps_by_type[14], checkpoints=steps_by_type[23], media_files=len(files),
                   full_outputs=len(assets.outputs), mapping=dict(stats))
     return entries, files
@@ -111,6 +129,7 @@ def run(args):
         stage = Path(tmp).resolve()
         expected.update(snapshot(home, stage, plan=plan))
         if verify:
+            verify_workspace_files(home, ledger.get("workspace_files", {}))
             validate_storage(stage, home, ledger["threads"], ledger["assets"], live=True)
             checks = validate_native(stage, home, ledger["threads"], executable)
             checks.update(replay(stage, home, ledger["threads"], executable, prepare=False))
@@ -118,11 +137,15 @@ def run(args):
         inventory = discover(source, args.manifest)
         with databases(stage, plan=plan) as conns:
             state, _, settings, catalog = conns
-            selected, kept, deleted = select(inventory, state, home, ledger, stage)
+            # Never split an archived conversation from its children.
+            archived = {c.root_id for c in inventory.conversations.values() if c.archived}
+            selected, kept, deleted = select(inventory, state, home, ledger, stage, excluded_roots=archived)
             desktop = Desktop(state, settings, catalog, home)
             plan_projects(inventory, desktop, selected)
             new_projects = sorted(inventory.projects[k].name for k,v in desktop.projects.items() if v.new)
             report = dict(status="plan" if plan else "dry_run", skipped_forward=len(inventory.skipped),
+                          skipped_archived_families=len(archived),
+                          skipped_archived_threads=sum(c.root_id in archived for c in inventory.conversations.values()),
                           already_imported=kept, kept_deleted=deleted,
                           main_chats=sum(not c.parent_id for c in selected),
                           children=sum(bool(c.parent_id) for c in selected),
@@ -130,7 +153,9 @@ def run(args):
                           projectless_children=len(desktop.standalone)-len(desktop.workspaces),
                           projects_created=len(new_projects), new_projects=new_projects,
                           projects_reused=sum(not v.new for v in desktop.projects.values()),
-                          working_directory_changes=[c.id for c in selected if c.cwd and not Path(c.cwd).is_dir()],
+                          workspace_files=len(desktop.workspace_files),
+                          workspace_bytes=sum(x["size"] for x in desktop.workspace_manifest.values()),
+                          working_directory_changes=[c.id for c in selected if c.cwd and location(desktop, c)[0] != c.cwd],
                           estimated_project_dates=new_projects)
             if plan or not selected:
                 if not selected:
@@ -148,11 +173,13 @@ def run(args):
         if apply:
             ledger["threads"].update(entries)
             ledger["assets"].update(files)
+            ledger.setdefault("workspace_files", {}).update(desktop.workspace_manifest)
             ledger.setdefault("symlinks", {}).update(links)
             report["status"] = "committed"
             expected.update(inventory._source.stamps)
             report["run_id"] = publish(home, stage, records, expected=expected, agy_home=source,
-                                       report=report, ledger=ledger, originals=originals, workspaces=desktop.workspaces)
+                                       report=report, ledger=ledger, originals=originals, workspaces=desktop.workspaces,
+                                       workspace_files=desktop.workspace_files)
         return report
 
 

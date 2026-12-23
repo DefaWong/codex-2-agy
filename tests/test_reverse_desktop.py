@@ -1,5 +1,6 @@
 """Regression tests for the two Desktop id namespaces and owner-scoped workspaces."""
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -106,6 +107,43 @@ class DesktopTests(unittest.TestCase):
             self.desktop().prepare_standalone([main])
         self.put(OUTPUTS+"previous", self.get(OUTPUTS+"active"))
         with self.assertRaisesRegex(ValueError, "unambiguously"):
+            self.desktop().prepare_standalone([main])
+
+    def test_projectless_scratch_plans_only_plain_files_without_creating_them(self):
+        desktop, main = self.desktop(), self.chat()
+        scratch = main.brain_dir / "scratch"
+        shots = scratch / "shots"
+        shots.mkdir(parents=True)
+        image = shots / "第 1 张.png"
+        image.write_bytes(b"picture")
+        script = scratch / "verify.py"
+        script.write_bytes(b"raise Exception()")
+        os.utime(script, ns=(NS, NS))
+        (scratch / "external").symlink_to(self.base)
+        (scratch / "alias").symlink_to(script)
+        (scratch / "broken").symlink_to(self.base / "missing")
+        desktop.prepare_standalone([main])
+        work = desktop.standalone[main.id] / "work"
+        self.assertFalse(work.exists())
+        self.assertEqual(desktop.workspace_files,
+                         {work / "shots" / image.name: image, work / script.name: script})
+        self.assertEqual(len(desktop.workspace_manifest), 2)
+        spec = desktop.workspace_manifest[(work / script.name).relative_to(self.root).as_posix()]
+        self.assertEqual(spec["mtime_ns"], NS)
+        self.assertEqual(spec["size"], len(script.read_bytes()))
+
+    def test_skips_linked_scratch_and_rejects_pipes_without_opening(self):
+        main = self.chat()
+        main.brain_dir.mkdir()
+        scratch = main.brain_dir / "scratch"
+        scratch.symlink_to(self.base)
+        desktop = self.desktop()
+        desktop.prepare_standalone([main])
+        self.assertFalse(desktop.workspace_files)
+        scratch.unlink()
+        scratch.mkdir()
+        os.mkfifo(scratch / "pipe")
+        with self.assertRaisesRegex(ValueError, "Unsupported scratch file"):
             self.desktop().prepare_standalone([main])
 
     def test_project_match_prefers_desktop_mapping_without_mutating_original(self):

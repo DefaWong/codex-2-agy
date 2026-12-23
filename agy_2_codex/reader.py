@@ -1,8 +1,7 @@
 """Read Antigravity's local SQLite/Protobuf history without opening any writer.
 
-The step table, not the text transcript, is authoritative. A native transcript
-can omit a canceled step. Only use its explicit step_index to recover display
-names for models whose wire enum is an opaque MODEL_PLACEHOLDER.
+The step table is authoritative. Only join transcript data by explicit step
+index, for model names and for fields removed by AGY's CLEARED operation.
 """
 from __future__ import annotations
 
@@ -130,6 +129,14 @@ class Media:
     uri: str
 
 
+@dataclass(frozen=True)
+class ArtifactComment:
+    uri: str
+    path: Path
+    approved: bool
+    comment: str
+
+
 @dataclass
 class Step:
     idx: int
@@ -154,6 +161,9 @@ class Step:
     usage: UsageStats = field(default_factory=UsageStats)
     payload: bytes = field(default=b"", repr=False)
     metadata: bytes = field(default=b"", repr=False)
+    artifact_comments: list[ArtifactComment] = field(default_factory=list)
+    missing_result_ids: set[str] = field(default_factory=set)
+    recovery: str = ""
 
 
 def _call(buf: bytes) -> ToolCallSpec:
@@ -170,15 +180,29 @@ def _media(buf: bytes, asset) -> Media:
     return Media(asset(uri) if uri else None, data, string(buf, 1), string(buf, 9), uri)
 
 
-def _decode(row: sqlite3.Row, asset, model: str) -> Step:
+def _artifact_comment(buf: bytes, asset) -> ArtifactComment:
+    # Only whole-document comments and explicit approvals have a known
+    # representation. A range selection must never become a file approval.
+    tags = [n for n, _, _ in decode_fields(buf)]
+    if len(tags) != len(set(tags)) or set(tags) - {1, 4, 5, 7}:
+        raise ValueError("Ambiguous Antigravity artifact comment")
+    uri, comment, status = string(buf, 1), string(buf, 4), one(buf, 7, 0)
+    if not uri or one(buf, 5, None) != b"" or status not in (0, 1) or (not status and not comment):
+        raise ValueError("Unsupported Antigravity artifact comment or approval")
+    return ArtifactComment(uri, asset(uri), status == 1, comment)
+
+
+def _decode(row: sqlite3.Row, asset, model: str, record=None) -> Step:
     idx, ty, status = row["idx"], row["step_type"], row["status"]
     payload, meta = row["step_payload"], row["metadata"]
-    if ty not in _BODY or row["step_format"] != 0 or status not in (3, 4, 6, 7):
+    cleared = status == 5
+    if ty not in _BODY or row["step_format"] != 0 or status not in (3, 4, 5, 6, 7):
         raise ValueError(f"Unsupported or in-progress Antigravity step {idx}: {ty}/{status}")
     msg = {n: v for n, _, v in decode_fields(payload)}
-    if (msg.get(1), msg.get(4), msg.get(5)) != (ty, status, meta) or _BODY[ty] not in msg:
+    if ((msg.get(1), msg.get(4), msg.get(5)) != (ty, status, meta)
+            or (not cleared and _BODY[ty] not in msg)):
         raise ValueError(f"Step {idx} does not match its SQLite row")
-    body = msg[_BODY[ty]]
+    body = msg.get(_BODY[ty], b"")
     created = _timestamp(one(meta, 1))
     if created is None:
         raise ValueError(f"Missing step creation time at {idx}")
@@ -190,10 +214,12 @@ def _decode(row: sqlite3.Row, asset, model: str) -> Step:
     if ty == 14:
         step.text = string(body, 2)
         step.media = [_media(m, asset) for m in many(body, 9)]
+        step.artifact_comments = [_artifact_comment(a, asset) for a in many(body, 7)]
     elif ty == 15:
         step.text = string(body, 8) or string(body, 1)
         step.thinking = string(body, 3)
-        step.calls = [_call(c) for c in many(body, 7)]
+        if not cleared:
+            step.calls = [_call(c) for c in many(body, 7)]
         step.media = [_media(m, asset) for m in many(body, 20)]
         usage = one(meta, 9)
         step.usage = UsageStats(
@@ -210,8 +236,18 @@ def _decode(row: sqlite3.Row, asset, model: str) -> Step:
         step.text = string(body, 1)
         step.media = [_media(m, asset) for m in many(body, 6)]
     elif ty == 132:
-        step.call = _call(one(meta, 4))
         result = one(body, 2)
+        if cleared:
+            # A display card and detached logs do not establish a complete
+            # tool pair. Only copy ordinary, directly readable results.
+            call = one(meta, 4)
+            if (not all(one(call, n) for n in (1, 2, 3))
+                    or not any(one(result, n) for n in (1, 4, 7))
+                    or not record or record.get("status") != "DONE"):
+                step.recovery = "skipped"
+                return step
+            step.status = 3
+        step.call = _call(one(meta, 4))
         step.output_preview = string(result, 1)
         step.text = step.output_preview
         uri = string(result, 7)
@@ -225,7 +261,82 @@ def _decode(row: sqlite3.Row, asset, model: str) -> Step:
         step.tool_payload = one(typed, 2)
         if step.tool_type == "InvokeSubagent":
             step.child_id = string(one(step.tool_payload, 2), 1)
+    if cleared:
+        _cleared_message(step, body, record, asset)
     return step
+
+
+def _cleared_message(step: Step, body: bytes, record, asset):
+    """Keep readable messages. Never reconstruct commands from display fragments."""
+    ty = step.step_type
+    step.recovery = "database"
+    if ty == 17:
+        step.recovery = "database_error" if step.error else "skipped"
+    elif ty == 101 and not step.text and not step.media:
+        step.recovery = "skipped"
+    if ty not in (14, 15, 23, 132):
+        return
+    if record:
+        expected = {14: "USER_INPUT", 15: "PLANNER_RESPONSE", 23: "CHECKPOINT", 132: "GENERIC"}
+        created = _sql_time(record.get("created_at"))
+        if (record.get("type") != expected[ty] or not created
+                or created // 10**9 != step.created_ns // 10**9):
+            raise ValueError("Cleared transcript type or time mismatch")
+    content = (record or {}).get("content") or ""
+    if ty == 14:
+        items = many(body, 3)
+        text = string(items[0], 1) if len(items) == 1 else step.text
+        if (not text or (step.text and step.text != text)
+                or (content and f"<USER_REQUEST>\n{text}\n</USER_REQUEST>" not in content)):
+            raise ValueError("Ambiguous cleared user input")
+        step.text = text
+        if not step.media:
+            for m in (record or {}).get("media") or []:
+                uri = m.get("uri")
+                if not uri:
+                    raise ValueError("Missing cleared user attachment")
+                path = asset(uri)
+                step.media.append(Media(path, b"", m.get("mime_type") or "", path.name, uri))
+    elif ty == 15:
+        if step.text and content and step.text != content:
+            raise ValueError("Conflicting cleared reply")
+        if not step.text and content:
+            step.text, step.recovery = content, "transcript"
+    elif ty == 23 and not step.text:
+        if content.count("<summary>") != 1 or content.count("</summary>") != 1:
+            raise ValueError("Ambiguous cleared checkpoint")
+        start, end = content.index("<summary>"), content.index("</summary>")
+        if end <= start + len("<summary>"):
+            raise ValueError("Invalid cleared checkpoint")
+        step.text = content[start:end + len("</summary>")]
+        step.recovery = "checkpoint_summary"
+
+
+def _cleared_calls(steps, records):
+    # A single group may end in intact tool results outside the cleared prefix.
+    # Each such result has the original call ID, name and full arguments.
+    for planner in steps:
+        if planner.step_type != 15 or not planner.recovery:
+            continue
+        calls = records.get(planner.idx, {}).get("tool_calls")
+        if calls is None:
+            calls = []
+        elif not isinstance(calls, list):
+            raise ValueError("Invalid cleared transcript tool calls")
+        for i in range(planner.idx + 1, len(steps)):
+            result = steps[i]
+            if result.step_type != 132:
+                break
+            if result.call:
+                pos = i - planner.idx - 1
+                if pos < len(calls):
+                    if calls[pos].get("name") != result.call.name:
+                        raise ValueError("Cleared tool identity mismatch")
+                    if calls[pos].get("args") != json.loads(result.call.arguments_json):
+                        raise ValueError("Cleared tool arguments disagree with database")
+                planner.calls.append(result.call)
+        if not planner.text and not planner.calls:
+            planner.recovery = "skipped"
 
 
 @dataclass
@@ -272,20 +383,25 @@ class Conversation:
     def transcript(self) -> Path:
         return self.brain_dir / ".system_generated/logs/transcript_full.jsonl"
 
-    def _models(self) -> dict[int, str]:
-        models = {}
+    def _transcript_fields(self, cleared: set[int]) -> tuple[dict[int, str], dict[int, dict]]:
+        models, records = {}, {}
         if self._source.track(self.transcript, required=False):
             if self.transcript.resolve() != self.transcript:
                 raise ValueError(f"Unsafe transcript for {self.id}")
             with self.transcript.open("rb") as f:
                 for line in f:
                     entry = json.loads(line)
+                    if entry.get("step_index") in cleared:
+                        idx = entry["step_index"]
+                        if type(idx) is not int or idx in records:
+                            raise ValueError(f"Ambiguous cleared transcript index at {self.id}/{idx}")
+                        records[idx] = entry
                     if entry.get("model") and entry.get("type") == "PLANNER_RESPONSE":
                         idx = entry["step_index"]
                         if idx in models:
                             raise ValueError(f"Repeated transcript model at {self.id}/{idx}")
                         models[idx] = entry["model"]
-        return models
+        return models, records
 
     def steps(self) -> list[Step]:
         """Read a single trajectory. Never cache the entire corpus in memory."""
@@ -300,7 +416,6 @@ class Conversation:
             assets.add(path)
             return path
 
-        models = self._models()
         digest = hashlib.sha256()
         steps: list[Step] = []
         pending: dict[str, ToolCallSpec] = {}
@@ -310,12 +425,16 @@ class Conversation:
         with self._source.database(self.db_path) as con:
             if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError(f"Damaged Antigravity database: {self.id}")
+            cleared = {r[0] for r in con.execute("SELECT idx FROM steps WHERE status=5")}
+            models, records = self._transcript_fields(cleared)
+            if cleared:
+                digest.update(hashlib.sha256(json.dumps(records, sort_keys=True, allow_nan=False).encode()).digest())
             for row in con.execute("SELECT * FROM steps ORDER BY idx"):
                 idx = len(steps)
                 if row["idx"] != idx:
                     raise ValueError(f"Missing step at {self.id}/{idx}")
                 try:
-                    step = _decode(row, asset, models.pop(idx, "") if row["step_type"] == 15 else "")
+                    step = _decode(row, asset, models.pop(idx, "") if row["step_type"] == 15 else "", records.get(idx))
                 except (IndexError, TypeError, AttributeError, UnicodeError, ValueError) as exc:
                     raise ValueError(f"Invalid Antigravity step at {self.id}/{idx}: {exc}") from exc
                 if step.step_type == 14:
@@ -333,13 +452,6 @@ class Conversation:
                             continue  # Unrelated prose or a non-file destination.
                         if path.is_relative_to(self.brain_dir) and path.is_file():
                             step.links[link] = asset(uri)
-                for call in step.calls:
-                    if call.id in seen:
-                        raise ValueError(f"Duplicate tool call at {self.id}/{idx}")
-                    pending[call.id] = call
-                    seen.add(call.id)
-                if step.call and pending.pop(step.call.id, None) != step.call:
-                    raise ValueError(f"Unmatched tool result at {self.id}/{idx}")
                 if step.child_id:
                     if step.child_id in children:
                         raise ValueError(f"Duplicate child reference at {self.id}/{idx}")
@@ -347,6 +459,25 @@ class Conversation:
                 digest.update(hashlib.sha256(step.payload).digest())
                 digest.update(hashlib.sha256(step.model.encode()).digest())
                 steps.append(step)
+        if cleared:
+            _cleared_calls(steps, records)
+        for step in steps:
+            for call in step.calls:
+                if call.id in seen:
+                    raise ValueError(f"Duplicate tool call at {self.id}/{step.idx}")
+                pending[call.id] = call
+                seen.add(call.id)
+            if step.call and pending.pop(step.call.id, None) != step.call:
+                raise ValueError(f"Unmatched tool result at {self.id}/{step.idx}")
+        # A canceled or errored planner may have emitted calls for which AGY
+        # never recorded results. Identify these only after checking the entire
+        # sequence for genuine matches, duplicate IDs and conflicting results.
+        if pending:
+            for step in steps:
+                if step.step_type == 15 and step.status in (6, 7):
+                    for call in step.calls:
+                        if pending.pop(call.id, None) is not None:
+                            step.missing_result_ids.add(call.id)
         if models or len(steps) != self.step_count or pending:
             raise ValueError(f"Incomplete history for {self.id} (steps, models or tool pairs)")
         if children != self._children:

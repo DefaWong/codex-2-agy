@@ -77,15 +77,44 @@ class IntegrationTest(unittest.TestCase):
                 return {p: (hash_file(p), p.stat().st_mtime_ns) for p in home.rglob("*") if p.is_file()}
 
             initial = fingerprints()
-            self.assertEqual(execute("plan")["children"], 1)
+            source.annotation.write_text(fixture.proto.encode_annotations_pbtxt(archived=True))
+            skip = execute("plan")
+            self.assertEqual(skip["status"], "unchanged")
+            self.assertEqual(skip["skipped_archived_families"], 1)
+            self.assertEqual(skip["skipped_archived_threads"], 2)
+            self.assertEqual(skip["children"], 0)
+            self.assertEqual(skip["projects_created"], 0)
+            source.annotation.write_text(fixture.proto.encode_annotations_pbtxt(pinned=True))
+            external = base / "other-project"
+            external.mkdir()
+            (external / "private.txt").write_bytes(b"unrelated")
+            (source.brain / "outside").symlink_to(external, target_is_directory=True)
+            (source.brain / "broken").symlink_to("absent")
+            # The old cwd still exists, but AGY now associates the group
+            # with another project root. Plan and publication must agree.
+            current = base / "current-project"
+            current.mkdir()
+            project = json.loads(source.project.read_bytes())
+            project["projectResources"]["resources"][0]["folderUri"] = current.as_uri()
+            source.project.write_text(json.dumps(project))
+            plan = execute("plan")
+            self.assertEqual(plan["children"], 1)
+            self.assertCountEqual(plan["working_directory_changes"], [fixture.CID, fixture.CHILD])
             self.assertEqual(execute("migrate","--dry-run")["native_replayed"], 2)
             self.assertFalse(records.exists())
             self.assertEqual(fingerprints(), initial)
             result = execute("migrate")
             self.assertEqual(result["native_resumed"], 1)
             self.assertEqual(result["status"], "committed")
+            self.assertEqual(result["original_symlinks"], 2)
+            backup = records / "runs" / result["run_id"] / "originals"
+            self.assertFalse(any(p.is_symlink() or p.name == "private.txt" for p in backup.rglob("*")))
+            links = json.loads((records / "ledger.json").read_bytes())["symlinks"]
+            self.assertEqual(links[(source.brain / "outside").relative_to(source.home).as_posix()], str(external))
             self.assertEqual(execute("verify")["native_threads"], 2)
             with closing(sqlite3.connect((home/STATE).as_uri()+"?immutable=1", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM threads WHERE cwd=? AND project_id=?",
+                                            (str(current), fixture.PID)).fetchone()[0], 2)
                 self.assertEqual(db.execute("SELECT created_at_ms,updated_at_ms,recency_at_ms,project_id "
                                             "FROM threads WHERE id=?", (fixture.CID,)).fetchone(),
                                  (fixture.START,fixture.START+98,fixture.START+1,fixture.PID))

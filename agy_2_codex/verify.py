@@ -106,7 +106,9 @@ def validate_storage(stage, home, entries, assets, *, live=False):
                       f"Item outside turn: {tid}")
                 ids.add(item["item_id"])
             check(len(ids) == spec["items"], f"Missing/duplicate items: {tid}")
-            check({int(k) for k in spec["step_map"]} == set(range(spec["steps"])),
+            mapped = {int(k) for k in spec["step_map"]}
+            skipped = {int(k) for k, reason in spec.get("cleared_steps", {}).items() if reason == "skipped"}
+            check(mapped.isdisjoint(skipped) and mapped | skipped == set(range(spec["steps"])),
                   f"Missing source steps: {tid}")
             check(all(values for values in spec["step_map"].values()) and
                   {i for values in spec["step_map"].values() for i in values} == ids,

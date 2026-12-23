@@ -129,7 +129,7 @@ def plan_projects(inventory, desktop, selected):
         desktop.register(project)
 
 
-def select(inventory, state, home, ledger, stage):
+def select(inventory, state, home, ledger, stage, *, excluded_roots=()):
     if inventory.conflicts:
         raise ValueError(f"Unresolved AGY conflicts: {inventory.conflicts[:5]}")
     existing = {r[0] for r in state.execute("SELECT id FROM threads")}
@@ -146,6 +146,8 @@ def select(inventory, state, home, ledger, stage):
     selected = []
     kept = deleted = 0
     for conv in ordered:
+        if excluded_roots and conv.root_id in excluded_roots:
+            continue
         tid = conv.id
         if str(uuid.UUID(tid)) != tid or conv.parent_id and conv.parent_id not in inventory.conversations:
             raise ValueError(f"Invalid or unresolved conversation ID: {tid}")
@@ -168,6 +170,17 @@ def select(inventory, state, home, ledger, stage):
     return selected, kept, deleted
 
 
+def location(desktop, conv):
+    """Use the same workspace selection in plan and publication."""
+    if conv.project_id == OUTSIDE:
+        return str(desktop.standalone[conv.id]), None
+    project = desktop.projects[conv.project_id]
+    if conv.cwd and Path(conv.cwd).is_dir() and any(
+            Path(conv.cwd).resolve().is_relative_to(Path(root).resolve()) for root in project.roots):
+        return conv.cwd, project
+    return project.roots[0], project
+
+
 class Writer:
     def __init__(self, home, stage, conns, cli_version, desktop):
         self.home, self.stage = home, stage
@@ -183,13 +196,7 @@ class Writer:
         self.index_entries = []
 
     def location(self, conv):
-        if conv.project_id != OUTSIDE:
-            project = self.desktop.projects[conv.project_id]
-            if conv.cwd and Path(conv.cwd).is_dir() and any(
-                    Path(conv.cwd).resolve().is_relative_to(Path(root).resolve()) for root in project.roots):
-                return conv.cwd, project
-            return project.roots[0], project
-        return str(self.desktop.standalone[conv.id]), None
+        return location(self.desktop, conv)
 
     def write(self, conv, mapped, cwd, project):
         tid = conv.id

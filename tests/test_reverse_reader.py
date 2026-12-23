@@ -10,7 +10,7 @@ from pathlib import Path
 from agy_2_codex.reader import _sql_time, discover, one
 from codex_2_agy import agy_proto as proto
 from codex_2_agy.agy_store import CONVERSATION_DB_DDL, SUMMARIES_DB_DDL, format_go_utc_datetime
-from codex_2_agy.protobuf_wire import f_msg, f_str
+from codex_2_agy.protobuf_wire import f_msg, f_str, f_varint
 
 CID = "aaaaaaaa-1234-4234-9234-aaaaaaaaaaaa"
 CHILD = "bbbbbbbb-1234-4234-9234-bbbbbbbbbbbb"
@@ -93,6 +93,61 @@ class ReverseReaderTests(unittest.TestCase):
                                                    body_field_number=tag, body_bytes=body)
                 db.execute("INSERT INTO steps(idx,step_type,status,metadata,step_payload) VALUES(?,?,3,?,?)",
                            (idx, ty, data, payload))
+
+    def replace_step(self, idx, tag, body, status=3):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            ty, meta = db.execute("SELECT step_type,metadata FROM steps WHERE idx=?", (idx,)).fetchone()
+            payload = proto.encode_cortex_step(step_type=ty, status=status, metadata_bytes=meta,
+                                               body_field_number=tag, body_bytes=body)
+            db.execute("UPDATE steps SET status=?,step_payload=? WHERE idx=?", (status, payload, idx))
+
+    def test_artifact_reviews_keep_original_files_and_require_explicit_approval(self):
+        plan = self.brain / "design plan.md"
+        plan.write_bytes(b"current plan")
+        whole = f_msg(5, b"", omit_empty=False)
+        approval = f_str(1, plan.as_uri()) + f_varint(7, 1) + whole
+        comment = f_str(1, self.output.as_uri()) + f_str(4, "review notes") + whole
+        self.replace_step(0, 19, f_msg(7, approval) + f_msg(7, comment))
+        conv = discover(self.home, None).conversations[CID]
+        user = conv.steps()[0]
+        self.assertEqual(user.text, "")
+        self.assertFalse(user.media)
+        self.assertEqual([(a.path, a.approved, a.comment) for a in user.artifact_comments],
+                         [(plan, True, ""), (self.output, False, "review notes")])
+        self.assertIn(plan, conv.dependencies())
+        original = conv.fingerprint()
+        plan.write_bytes(b"modified plan")
+        self.assertNotEqual(discover(self.home, None).conversations[CID].fingerprint(), original)
+
+    def test_rejects_ambiguous_or_external_artifact_approvals(self):
+        local = f_str(1, self.output.as_uri())
+        whole = f_msg(5, b"", omit_empty=False)
+        for invalid in (local + f_varint(7, 1), local + whole + f_varint(7, 9),
+                        local + local + whole + f_varint(7, 1), local + whole + f_msg(2, b"x") + f_varint(7, 1),
+                        local + whole, local + whole + f_varint(7, 1) + f_varint(7, 2)):
+            self.replace_step(0, 19, f_msg(7, invalid))
+            with self.assertRaisesRegex(ValueError, "artifact comment"):
+                discover(self.home, None).conversations[CID].steps()
+        self.replace_step(0, 19, f_msg(7, f_str(1, self.project.as_uri()) + whole + f_varint(7, 1)))
+        with self.assertRaisesRegex(ValueError, "outside"):
+            discover(self.home, None).conversations[CID].steps()
+
+    def test_unmatched_calls_only_allowed_for_explicitly_interrupted_planners(self):
+        paired = proto.ToolCallSpec("call1", "invoke_subagent", "{}")
+        missing = proto.ToolCallSpec("call2", "run_command", '{"CommandLine":"example"}')
+        body = proto.encode_planner_response(tool_calls=[paired, missing])
+        for status in (6, 7):
+            self.replace_step(1, 20, body, status)
+            planner = discover(self.home, None).conversations[CID].steps()[1]
+            self.assertEqual(planner.missing_result_ids, {"call2"})
+            self.assertEqual(planner.calls, [paired, missing])
+        for status in (3, 4):
+            self.replace_step(1, 20, body, status)
+            with self.assertRaisesRegex(ValueError, "Incomplete history"):
+                discover(self.home, None).conversations[CID].steps()
+        self.replace_step(1, 20, proto.encode_planner_response(tool_calls=[missing]), 7)
+        with self.assertRaisesRegex(ValueError, "Unmatched tool"):
+            discover(self.home, None).conversations[CID].steps()
 
     def test_reads_full_steps_and_preserves_source(self):
         before = {p: p.stat().st_mtime_ns for p in self.home.rglob("*")}

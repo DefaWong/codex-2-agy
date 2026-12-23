@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .journal import workspace_root
+from .journal import workspace_manifest, workspace_root
 
 OUTSIDE = "outside-of-project"
 OUTPUTS = "electron-owner-value:thread-projectless-output-directories:"
@@ -82,6 +83,35 @@ def projectless_settings(state, settings, home):
     return {OUTPUTS + owner: scoped[OUTPUTS + owner], HINTS + owner: hints}
 
 
+def _scratch_files(conv):
+    """Walk real directories only. Link metadata is handled by gather_originals."""
+    scratch = conv.brain_dir / "scratch"
+    source = getattr(conv, "_source", None)
+    if scratch.is_symlink():
+        return
+    if source:
+        source.track(scratch, required=False)
+    if not scratch.exists():
+        return
+    pending = [scratch]
+    while pending:
+        directory = pending.pop()
+        if not directory.is_dir() or directory.is_symlink() or directory.resolve() != directory:
+            raise ValueError(f"Unsafe scratch directory: {directory}")
+        for path in sorted(directory.iterdir()):
+            mode = path.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                continue
+            if source:
+                source.track(path)
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                yield path.relative_to(scratch), path
+            else:
+                raise ValueError(f"Unsupported scratch file: {path}")
+
+
 class Desktop:
     def __init__(self, state, settings, catalog, home):
         self.state, self.settings, self.catalog, self.home = state, settings, catalog, home
@@ -110,6 +140,8 @@ class Desktop:
         self.profile = destination_profile(state)
         self.standalone = {}
         self.workspaces = {}
+        self.workspace_files = {}
+        self.workspace_manifest = {}
         self.sequence = catalog.execute(
             "SELECT observation_sequence FROM local_thread_catalog_sync_state WHERE host_id='local'"
         ).fetchone()
@@ -130,9 +162,6 @@ class Desktop:
         for conv in singles:
             if conv.id in self.outputs or conv.id in self.hints or conv.id in self.registry["thread-project-membership-host-ids"]:
                 raise ValueError(f"Conflicting Desktop projectless registration: {conv.id}")
-            scratch = conv.brain_dir / "scratch"
-            if scratch.is_symlink() or (scratch.exists() and any(scratch.iterdir())):
-                raise ValueError(f"Unexpected standalone scratch content: {conv.id}")
             if not conv.parent_id:
                 date = datetime.fromtimestamp(conv.created_ns // 10**9).strftime("%Y-%m-%d")
                 cwd = workspace_root(self.home) / date / ("new-chat-" + conv.id[:8])
@@ -143,6 +172,11 @@ class Desktop:
         for conv in singles:
             if conv.parent_id:
                 self.standalone[conv.id] = self.standalone[conv.root_id]
+            for rel, source in _scratch_files(conv):
+                if conv.parent_id:
+                    raise ValueError(f"Child scratch files cannot share the parent workspace: {conv.id}")
+                self.workspace_files[self.standalone[conv.id] / "work" / rel] = source
+        self.workspace_manifest = workspace_manifest(self.home, self.workspaces, self.workspace_files)
 
     def register(self, project):
         wanted = roots_key(project.roots)

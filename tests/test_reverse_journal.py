@@ -139,6 +139,103 @@ class ReverseJournalTests(unittest.TestCase):
         self.assertEqual(keep.read_text(), "important")
         self.assert_restored()
 
+    def scratch_fixture(self):
+        cwd = j.workspace_root(self.home) / "2026-11-30/new-chat-000000ab"
+        source = self.agy / "antigravity/brain/chat/scratch/shots/验证.py"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"raise RuntimeError()")
+        source.chmod(0o755)
+        os.utime(source, ns=(self.mtime, self.mtime))
+        dest = cwd / "work/shots" / source.name
+        return cwd, source, dest, dict(workspaces={cwd: self.mtime}, workspace_files={dest: source})
+
+    def test_workspace_files_preserve_data_and_time_but_not_execution(self):
+        cwd, source, dest, args = self.scratch_fixture()
+        manifest = j.workspace_manifest(self.home, **args)
+        self.assertFalse(cwd.exists())
+        run = self.publish(**args)
+        self.assertEqual(j._info(dest), j._info(source))
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(dest.parent.stat().st_mtime_ns, self.mtime)
+        backup = self.records / "runs" / run / "originals" / source.relative_to(self.agy)
+        self.assertEqual(j._info(backup), j._info(source))
+        self.assertNotEqual(backup.stat().st_ino, dest.stat().st_ino)
+        self.assertEqual(json.loads((self.records / "ledger.json").read_bytes())["workspace_files"], manifest)
+        j.verify_workspace_files(self.home, manifest)
+        keep = dest.parent / "later.txt"
+        keep.write_bytes(b"later")
+        j.rollback(self.home, self.records, run)
+        self.assert_restored()
+        self.assertFalse(dest.exists())
+        self.assertEqual(keep.read_bytes(), b"later")
+        self.assertEqual(j._info(backup), j._info(source))
+
+    def test_workspace_modified_or_replaced_file_refuses_all_undo(self):
+        cwd, source, dest, args = self.scratch_fixture()
+        manifest = j.workspace_manifest(self.home, **args)
+        run = self.publish(**args)
+        dest.write_bytes(b"new data")
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            j.verify_workspace_files(self.home, manifest)
+        with self.assertRaisesRegex(RuntimeError, "Newer data"):
+            j.rollback(self.home, self.records, run)
+        self.assertEqual(dest.read_bytes(), b"new data")
+        replacement = dest.parent / "replacement"
+        j._write(replacement, source)
+        os.replace(replacement, dest)
+        j.verify_workspace_files(self.home, manifest)
+        with self.assertRaisesRegex(RuntimeError, "Newer data"):
+            j.rollback(self.home, self.records, run)
+        self.assertEqual(self.index.read_bytes(), b"changed")
+        self.assertEqual(j._info(dest), j._info(source))
+
+    def test_workspace_file_safety_and_collision(self):
+        cwd, source, dest, args = self.scratch_fixture()
+        for bad in (cwd / "work", cwd / "work/../escape", cwd / "outputs/no",
+                    self.home / "outside", cwd.parent / "new-chat-000000aa/work/file",
+                    cwd / "work/Shots/other", dest.parent):
+            with self.subTest(path=bad), self.assertRaises(RuntimeError):
+                self.publish(workspaces=args["workspaces"], workspace_files={dest: source, bad: source})
+        alias = source.parent / "linked"
+        alias.symlink_to(source)
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            self.publish(workspaces=args["workspaces"], workspace_files={dest: alias})
+        self.assertFalse(cwd.exists())
+        self.assert_restored()
+
+    def test_workspace_exclusive_creation_preserves_late_collision(self):
+        cwd, source, dest, args = self.scratch_fixture()
+        link = os.link
+
+        def collide(tmp, final, **kwargs):
+            self.assertEqual(final, dest)
+            j._write(final, source)  # identical bytes and time, independently created
+            link(tmp, final, **kwargs)
+
+        with patch.object(j.os, "link", side_effect=collide):
+            with self.assertRaises(FileExistsError):
+                self.publish(**args)
+        self.assert_restored()
+        self.assertEqual(j._info(dest), j._info(source))
+
+    def test_workspace_interruption_between_link_and_unlink(self):
+        cwd, source, dest, args = self.scratch_fixture()
+        real_unlink = Path.unlink
+
+        def interrupt(path, *a, **kw):
+            if path.parent == dest.parent and path.name.startswith(".agy-"):
+                raise KeyboardInterrupt
+            return real_unlink(path, *a, **kw)
+
+        with patch.object(Path, "unlink", interrupt), patch.object(j, "_restore", side_effect=KeyboardInterrupt):
+            with self.assertRaisesRegex(RuntimeError, "manual rollback"):
+                self.publish(**args)
+        self.assertEqual(len(list(dest.parent.iterdir())), 2)
+        run = next((self.records / "runs").iterdir()).name
+        j.rollback(self.home, self.records, run)
+        self.assertFalse(cwd.exists())
+        self.assert_restored()
+
     def test_desktop_workspace_reuses_existing_date_without_adopting_or_removing_it(self):
         home = self.home.parent / ".codex"
         home.mkdir()

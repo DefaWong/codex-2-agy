@@ -7,7 +7,7 @@ from pathlib import Path
 
 from agy_2_codex.assets import AssetStore
 from agy_2_codex.mapper import map_agy_model_to_codex, map_conversation
-from agy_2_codex.reader import Conversation, Media, Step
+from agy_2_codex.reader import ArtifactComment, Conversation, Media, Step
 from codex_2_agy.agy_proto import (
     ToolCallSpec, UsageStats, encode_tool_file_edit, encode_tool_run_command,
 )
@@ -112,6 +112,71 @@ class TestReverseMapper(unittest.TestCase):
         self.assertIn("#L12)", rendered)
         self.assertTrue(rendered.endswith(link))
         self.assertFalse(self.codex.exists())
+
+    def test_artifact_approval_is_passive_with_exact_checkpoint_validation(self):
+        plan = self.agy / "plan v1.md"
+        plan.write_bytes(b"proposal\r\n")
+        review = ArtifactComment(plan.as_uri(), plan, True, "")
+        original = f"Comments on artifact URI: {review.uri}\n\nThe user has approved this document.\n\n"
+        checkpoint = f_msg(30, f_varint(12, 1) + f_msg(30, f_str(1, original)))
+        steps = [step(0, 14, artifact_comments=[review]), step(1, 23, "summary", payload=checkpoint)]
+        m = self.mapped(steps)
+        self.assertEqual(m.stats["artifact_approvals"], 1)
+        self.assertEqual(m.stats["artifact_reviews"], 1)
+        self.assertEqual(m.stats["retained_requests"], 1)
+        note, mention = m.items[0]["item_json"]["content"]
+        self.assertIn("已批准", note["text"])
+        self.assertIn("不授予当前操作权限", note["text"])
+        self.assertIn(review.uri, note["text"])
+        self.assertEqual(mention["type"], "mention")
+        staged = self.stage / Path(mention["path"]).relative_to(self.codex)
+        self.assertEqual(staged.read_bytes(), plan.read_bytes())
+        self.assertFalse(self.codex.exists())
+        request = next(e["payload"] for e in m.events if e["type"] == "response_item")
+        self.assertEqual(request["role"], "user")
+        self.assertEqual([part["text"] for part in request["content"]], [note["text"], mention["path"]])
+        retained = next(e["payload"]["replacement_history"] for e in m.events if e["type"] == "compacted")
+        self.assertEqual(retained[0], request)
+        steps[1].payload = checkpoint.replace(b"v1.md", b"v2.md")
+        with self.assertRaisesRegex(ValueError, "Unsupported checkpoint"):
+            self.mapped(steps)
+
+    def test_comments_preserve_existing_media_and_do_not_imply_approval(self):
+        plan = self.agy / "plan.md"
+        plan.write_bytes(b"proposal")
+        review = ArtifactComment(plan.as_uri(), plan, False, "Needs another review")
+        pdf = Media(None, b"%PDF-test", "application/pdf", "source.pdf", "")
+        m = self.mapped([step(0, 14, "intro", media=[pdf], artifact_comments=[review])])
+        text, first, second = m.items[0]["item_json"]["content"]
+        self.assertTrue(text["text"].startswith("intro"))
+        self.assertIn(review.comment, text["text"])
+        self.assertNotIn("已批准", text["text"])
+        self.assertEqual([first["name"], second["name"]], ["source.pdf", "plan.md"])
+        self.assertEqual(m.stats["artifact_approvals"], 0)
+
+    def test_missing_results_are_passive_and_preserve_exact_arguments(self):
+        call = ToolCallSpec("missing", "run_command", '{ "CommandLine": "example" }')
+        for status in (6, 7):
+            steps = [step(0, 14, "question"), step(1, 15, calls=[call], status=status,
+                                                   missing_result_ids={call.id}), step(2, 14, "next")]
+            m = self.mapped(steps)
+            self.assertEqual(m.stats["missing_tool_results"], 1)
+            self.assertEqual(m.stats["calls"], 0)
+            self.assertEqual(m.stats["call_outputs"], 0)
+            self.assertEqual(m.step_map[1], [call.id])
+            item = m.items[1]["item_json"]
+            self.assertEqual(item["type"], "functionCallOutput")
+            self.assertEqual(item["name"], "antigravity_missing_tool_result")
+            self.assertIn("执行状态未知", item["output"])
+            detail = json.loads(item["output"].split("\n", 1)[1])
+            self.assertEqual(detail["arguments_json"], call.arguments_json)
+            self.assertEqual(detail["id"], call.id)
+            self.assertEqual(detail["name"], call.name)
+            model = [e["payload"] for e in m.events if e["type"] == "response_item"]
+            self.assertEqual(model[1]["output"], item["output"])
+            self.assertFalse(any("call_id" in row or row["type"] == "function_call" for row in model))
+        with self.assertRaisesRegex(ValueError, "Unexpected missing"):
+            self.mapped([step(0, 15, calls=[call], missing_result_ids={call.id})])
 
     def test_structured_edits_and_subagent(self):
         edit = ToolCallSpec("c", "edit_file", '{"Path":"/tmp/notes"}')

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unicodedata
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -197,11 +198,13 @@ def _mkdir(path: Path) -> None:
 
 
 def _write(path: Path, source: bytes | Path, *, mode: int = 0o600,
-           expected: tuple | None = None, verify: dict | None = None, database: bool = False) -> None:
+           expected: tuple | None = None, verify: dict | None = None, database: bool = False,
+           before_create: Callable[[Path], None] | None = None) -> None:
     """Stage a durable file on the destination filesystem before replacing it."""
     _checked(path)
     _mkdir(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".agy-")
+    tmp_identity = os.fstat(fd)
     try:
         with os.fdopen(fd, "wb") as out:
             os.fchmod(fd, mode & 0o777)
@@ -230,10 +233,22 @@ def _write(path: Path, source: bytes | Path, *, mode: int = 0o600,
             # Copying the history DB can take several seconds. Refuse to
             # combine it with a WAL created while the copy was in flight.
             _unchanged({Path(str(path) + suffix): None for suffix in SIDECARS})
-        os.replace(tmp, path)
+        if before_create:
+            # Journal the exact inode before making a new workspace file visible.
+            # link() is exclusive, even if a new user file appears at this point.
+            before_create(Path(tmp))
+            if not os.path.samestat(os.lstat(_checked(Path(tmp))), tmp_identity):
+                raise RuntimeError(f"Temporary workspace file replaced: {tmp}")
+            os.link(tmp, _checked(path), follow_symlinks=False)
+        else:
+            os.replace(tmp, path)
         _sync_dir(path.parent)
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(os.lstat(tmp), tmp_identity):
+                Path(tmp).unlink()
+                if before_create:
+                    _sync_dir(path.parent)
 
 
 def _json(value: dict) -> bytes:
@@ -246,7 +261,7 @@ def _info(path: Path) -> dict | None:
         return None
     _require_regular(path)
     digest = hashlib.sha256()
-    with path.open("rb") as f:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
     _unchanged({path: before})
@@ -322,7 +337,8 @@ def _operations(stage: Path, home: Path, records: Path, expected: dict, ledger: 
         yield name, dest, files[name]
 
 
-def _space(home: Path, records: Path, ops: list, originals: dict) -> None:
+def _space(home: Path, records: Path, ops: list, originals: dict,
+           workspace_files: dict[Path, Path] | None = None) -> None:
     backup = sum(p.stat().st_size for p in originals.values())
     peak = growth = 0
     for _, dest, value in ops:
@@ -332,13 +348,19 @@ def _space(home: Path, records: Path, ops: list, originals: dict) -> None:
         peak = max(peak, current, size)
         growth += max(0, size - current)
     reserve = 128 * 1024 ** 2
-    if home.stat().st_dev == records.stat().st_dev:
-        enough = shutil.disk_usage(home).free >= backup + growth + peak + reserve
-    else:
-        enough = (shutil.disk_usage(home).free >= growth + peak + reserve
-                  and shutil.disk_usage(records).free >= backup + reserve)
-    if not enough:
-        raise RuntimeError("Insufficient free space for backups, publication and rollback")
+    volumes = {}
+
+    def include(path, size):
+        dev = path.stat().st_dev
+        volumes[dev] = (path, size + volumes.get(dev, (None, 0))[1])
+
+    include(home, growth + peak)
+    include(records, backup)
+    for dest, source in (workspace_files or {}).items():
+        include(next(p for p in dest.parents if p.exists()), source.stat().st_size)
+    for path, needed in volumes.values():
+        if shutil.disk_usage(path).free < needed + reserve:
+            raise RuntimeError("Insufficient free space for backups, publication and rollback")
 
 
 def _status(run: Path, journal: dict, status: str) -> None:
@@ -352,13 +374,22 @@ def _workspace_path(home: Path, name: str) -> Path:
     root = workspace_root(home)
     if name == "." and home.name != ".codex":
         return _checked(root)
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(/new-chat-[0-9a-f]{8}(/(outputs|work))?)?", name):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(/new-chat-[0-9a-f]{8}(/(outputs|work(/[^/]+)*))?)?", name):
         raise RuntimeError(f"Invalid projectless workspace path: {name}")
     date.fromisoformat(name[:10])
     return _child(root, name)
 
 
-def _workspace_plan(home: Path, workspaces: dict[Path, int]) -> dict[Path, int]:
+def _workspace_file(home: Path, name: str) -> Path:
+    path = _workspace_path(home, name)
+    parts = Path(name).parts
+    if len(parts) < 4 or parts[2] != "work":
+        raise RuntimeError(f"Invalid projectless workspace file: {name}")
+    return path
+
+
+def _workspace_plan(home: Path, workspaces: dict[Path, int],
+                    workspace_files: dict[Path, Path] | None = None) -> dict[Path, int]:
     """Only the base and date folders may already exist. Never adopt a cwd."""
     root = _checked(workspace_root(home))
     if not root.is_dir() and (home.name == ".codex" or root.exists()):
@@ -377,10 +408,54 @@ def _workspace_plan(home: Path, workspaces: dict[Path, int]) -> dict[Path, int]:
             elif not parent.is_dir():
                 raise RuntimeError(f"Invalid workspace parent: {parent}")
         dirs.update({path: created for path in (cwd, cwd / "work", cwd / "outputs")})
+    names = {}
+    for dest in workspace_files or {}:
+        if not dest.is_relative_to(root):
+            raise RuntimeError(f"Unexpected workspace destination: {dest}")
+        name = dest.relative_to(root).as_posix()
+        path = _workspace_file(home, name)
+        cwd = root.joinpath(*Path(name).parts[:2])
+        if cwd not in workspaces:
+            raise RuntimeError(f"Unexpected workspace destination: {dest}")
+        # Catch file/directory collisions and macOS case or Unicode aliases
+        # while the entire destination is still private to this plan.
+        parent = cwd / "work"
+        for part in path.relative_to(parent).parts:
+            parent = parent / part
+            key = unicodedata.normalize("NFC", str(parent)).casefold()
+            if names.setdefault(key, parent) != parent or (parent != path and parent in workspace_files):
+                raise RuntimeError(f"Conflicting workspace destinations: {path}")
+            if parent != path:
+                dirs[parent] = workspaces[cwd]
     return dirs
 
 
-def _create_workspaces(home: Path, dirs: dict, run: Path, journal: dict) -> None:
+def workspace_manifest(home: Path, workspaces: dict[Path, int], workspace_files: dict[Path, Path]) -> dict:
+    """Check the proposed layout and hash every source without touching Documents."""
+    if not workspace_files:
+        return {}
+    _workspace_plan(home, workspaces, workspace_files)
+    return _workspace_info(home, workspace_files)
+
+
+def _workspace_info(home: Path, workspace_files: dict[Path, Path]) -> dict:
+    manifest = {}
+    for dest, source in workspace_files.items():
+        info = _info(_checked(source))
+        if not info:
+            raise RuntimeError(f"Missing workspace source: {source}")
+        manifest[dest.relative_to(workspace_root(home)).as_posix()] = info
+    return manifest
+
+
+def verify_workspace_files(home: Path, manifest: dict) -> None:
+    for name, info in manifest.items():
+        if not info or _info(_workspace_file(home, name)) != info:
+            raise RuntimeError(f"Workspace file verification failed: {name}")
+
+
+def _create_workspaces(home: Path, dirs: dict, run: Path, journal: dict,
+                       files: dict[Path, Path], manifest: dict) -> None:
     # A collision during creation must never cause the other writer's empty
     # directory to be removed. Record ownership only after exclusive mkdir.
     root = workspace_root(home)
@@ -390,6 +465,15 @@ def _create_workspaces(home: Path, dirs: dict, run: Path, journal: dict) -> None
         key = path.relative_to(root).as_posix()
         journal["workspace_dirs"][key] = [*stamp(path)[:2], created]
         _status(run, journal, "publishing")
+    for dest, source in files.items():
+        name = dest.relative_to(root).as_posix()
+
+        def remember(tmp):
+            journal["workspace_files"][name] = {
+                "identity": list(stamp(tmp)[:2]), "after": manifest[name], "temp": tmp.name}
+            _status(run, journal, "publishing")
+
+        _write(dest, _checked(source), verify=manifest[name], before_create=remember)
     # Child creation changes the parent's mtime. Set timestamps last.
     for path, created in reversed(dirs.items()):
         key = path.relative_to(root).as_posix()
@@ -431,6 +515,25 @@ def _restore(home: Path, records: Path, run: Path, journal: dict) -> None:
     owned = {_workspace_path(home, name): tuple(info[:2])
              for name, info in journal.get("workspace_dirs", {}).items()}
     empty_candidates.extend(owned)
+    scratch = {}
+    for name, item in journal.get("workspace_files", {}).items():
+        dest = _workspace_file(home, name)
+        if dest.parent not in owned or not re.fullmatch(r"\.agy-[a-z0-9_]+", item["temp"]):
+            raise RuntimeError(f"Invalid workspace file in journal: {name}")
+        # A crash between the exclusive link and unlink can leave both names.
+        # No preexisting file with identical contents can qualify for removal.
+        for path in (dest, dest.with_name(item["temp"])):
+            previous = stamp(_checked(path))
+            if not previous and (status != "committed" or path != dest):
+                continue
+            if not previous or previous[:2] != tuple(item["identity"]):
+                if path != dest or status == "publishing":
+                    continue
+                raise RuntimeError(f"Rollback refused. Newer data was preserved: {path}")
+            if ((status == "committed" and path == dest and list(previous) != item["stamp"])
+                    or _info(path) != item["after"]):
+                raise RuntimeError(f"Rollback refused. Newer data was preserved: {path}")
+            scratch[path] = previous, item["after"]
     check_offline(home)
     _status(run, journal, "rolling_back")
     # Publication removes sidecars first, so undo restores them last.
@@ -444,6 +547,12 @@ def _restore(home: Path, records: Path, run: Path, journal: dict) -> None:
                    database=item["path"] in DATABASES)
         if _info(path) != item["before"]:
             raise RuntimeError(f"Rollback verification failed for {path}")
+    for path, (previous, info) in scratch.items():
+        # Removing one of two links updates ctime on the other.
+        if (stamp(_checked(path)) or ())[:4] != previous[:4] or _info(path) != info:
+            raise RuntimeError(f"Workspace file changed during rollback: {path}")
+        path.unlink()
+        _sync_dir(path.parent)
     # A stale empty scratch directory would block a future import. Remove only
     # the directories this run introduced and only while they are empty.
     for path in sorted(empty_candidates, key=lambda p: len(p.parts), reverse=True):
@@ -472,13 +581,20 @@ def rollback(home: Path, state_dir: Path, run_id: str) -> None:
 def publish(home: Path, stage: Path, state_dir: Path, *, expected: dict[Path, tuple | None],
             agy_home: Path | None = None, report: dict | None = None, ledger: dict | None = None,
             originals: dict[str, Path] | None = None,
-            workspaces: dict[Path, int] | None = None) -> str:
+            workspaces: dict[Path, int] | None = None,
+            workspace_files: dict[Path, Path] | None = None) -> str:
     """Publish files in stage relative to home. Return the external undo ID."""
     _roots(home, stage, state_dir, agy_home)
-    if workspaces:
+    workspaces = workspaces or {}
+    workspace_files = workspace_files or {}
+    if workspaces or workspace_files:
         _roots(workspace_root(home), stage, state_dir, agy_home)
-    originals = originals or {}
+    originals = dict(originals or {})
     expected = dict(expected)
+    for path in workspace_files.values():
+        if agy_home is None or not path.is_relative_to(agy_home):
+            raise RuntimeError(f"Invalid workspace source: {path}")
+        originals.setdefault(path.relative_to(agy_home).as_posix(), path)
     for name, path in originals.items():
         if agy_home is None or _child(agy_home, str(name)).resolve() != path.resolve():
             raise RuntimeError(f"Invalid source for original: {name}")
@@ -490,15 +606,21 @@ def publish(home: Path, stage: Path, state_dir: Path, *, expected: dict[Path, tu
             status = json.loads(_checked(prior).read_bytes()).get("status")
             if status not in ("committed", "rolled_back"):
                 raise RuntimeError(f"Roll back unfinished migration {prior.parent.name} before applying")
+        dirs = _workspace_plan(home, workspaces, workspace_files) if workspaces or workspace_files else {}
+        files = _workspace_info(home, workspace_files)
+        if files and ledger is not None:
+            previous = ledger.get("workspace_files", {})
+            if any(name in previous and previous[name] != spec for name, spec in files.items()):
+                raise RuntimeError("Workspace source changed since planning")
+            ledger = dict(ledger, workspace_files={**previous, **files})
         ops = list(_operations(stage, home, state_dir, expected, ledger))
-        dirs = _workspace_plan(home, workspaces) if workspaces else {}
         _unchanged(expected)
-        _space(home, state_dir, ops, originals)
+        _space(home, state_dir, ops, originals, workspace_files)
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:12]
         run = runs / run_id
         _mkdir(run)
         journal = {"version": 1, "run_id": run_id, "home": str(home.resolve()), "entries": [],
-                   "workspace_dirs": {}}
+                   "workspace_dirs": {}, "workspace_files": {}}
         new_dirs = set()
         for idx, (name, dest, value) in enumerate(ops):
             before = _info(dest)
@@ -532,7 +654,11 @@ def publish(home: Path, stage: Path, state_dir: Path, *, expected: dict[Path, tu
         _unchanged(expected)
         _status(run, journal, "publishing")
         try:
-            _create_workspaces(home, dirs, run, journal)
+            # Use the verified private originals so that no change to a source
+            # directory can redirect a read once publication has started.
+            copies = {dest: run / "originals" / src.relative_to(agy_home)
+                      for dest, src in workspace_files.items()}
+            _create_workspaces(home, dirs, run, journal, copies, files)
             for item, (_, dest, value) in zip(journal["entries"], ops):
                 if item["before"] == item["after"]:
                     continue
@@ -546,6 +672,12 @@ def publish(home: Path, stage: Path, state_dir: Path, *, expected: dict[Path, tu
             for item, (_, dest, _) in zip(journal["entries"], ops):
                 if _info(dest) != item["after"]:
                     raise RuntimeError(f"Publication verification failed: {dest}")
+            verify_workspace_files(home, files)
+            for name, item in journal["workspace_files"].items():
+                after = stamp(_workspace_file(home, name))
+                if not after or list(after[:2]) != item["identity"]:
+                    raise RuntimeError(f"Workspace file replaced during publication: {name}")
+                item["stamp"] = list(after)
             _write(run / "report.json", _json(dict(report or {}, run_id=run_id)))
             _status(run, journal, "committed")
         except BaseException:

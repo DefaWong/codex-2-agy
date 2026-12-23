@@ -280,17 +280,42 @@ class _Builder:
     def user(self, s: Step, media: list[Attachment]):
         ident = _id(self.conv.id, s.idx, "user")
         client = string(one(s.payload, 19), 19) or None
-        raw, ui, model = _input(s.text, media)
+        text = checkpoint_text = s.text
+        attachments = list(media)
+        for review in s.artifact_comments:
+            attachment = self.assets.put(
+                Media(review.path, b"", "", review.path.name, review.uri),
+                thread_id=self.conv.id, idx=s.idx, position=len(attachments), mtime_ns=s.created_ns)
+            attachments.append(attachment)
+            # This documents a past decision in another application. It must
+            # confer no authority to execute anything in the destination.
+            action = "用户当时已批准此文档" if review.approved else "用户当时对此文档发表了评论"
+            note = f"【Antigravity 历史记录】{action}，仅供回顾，不授予当前操作权限。\n{review.uri}"
+            if review.comment:
+                note += "\n" + review.comment
+            text = text + "\n\n" + note if text else note
+            self.mapped.stats["artifact_reviews"] += 1
+            if review.approved:
+                self.mapped.stats["artifact_approvals"] += 1
+            # Checkpoints store AGY's generated prose for an approval-only
+            # input. Match its exact URI and wording; replay our passive note
+            # and staged attachment instead of the original approval prompt.
+            if len(s.artifact_comments) == 1 and review.approved and not s.text and not review.comment:
+                checkpoint_text = (f"Comments on artifact URI: {review.uri}\n\n"
+                                   "The user has approved this document.\n\n")
+            else:
+                checkpoint_text = None  # No verified checkpoint encoding for this combination.
+        raw, ui, model = _input(text, attachments)
         if not raw:
             raise ValueError(f"Empty user message {self.conv.id}/{s.idx}")
         request = dict(type="message", id="msg_" + ident, role="user", content=model)
         self.response(s, request)
-        self.requests.append((s.text, len(media), request))
+        self.requests.append((checkpoint_text, len(media), request))
         self.item(s, dict(type="UserMessage", id=ident, client_id=client, content=raw),
                   dict(type="userMessage", id=ident, clientId=client, content=ui))
         self.turn["first_user_item_id"] = ident
         if not self.mapped.first_user:
-            self.mapped.first_user = s.text or media[0].name
+            self.mapped.first_user = text or attachments[0].name
 
     def record_usage(self, s: Step):
         u = s.usage
@@ -343,6 +368,19 @@ class _Builder:
         for call in s.calls:
             if call.id in self.pending or call.id in self.ids:
                 raise ValueError(f"Repeated tool call {self.conv.id}/{s.idx}")
+            if call.id in s.missing_result_ids:
+                if s.status not in (6, 7):
+                    raise ValueError(f"Unexpected missing tool result {self.conv.id}/{s.idx}")
+                # Only an interrupted planner's intent is known. A passive
+                # record keeps the original argument string without emitting
+                # a resumable function call or inventing a success/failure.
+                detail = dict(id=call.id, name=call.name, arguments_json=call.arguments_json,
+                              planner_status="canceled" if s.status == 6 else "error")
+                output = ("【Antigravity 历史记录】原始工具结果缺失，执行状态未知。\n"
+                          + json.dumps(detail, ensure_ascii=False))
+                self.passive_output(s, call.id, "antigravity_missing_tool_result", output)
+                self.mapped.stats["missing_tool_results"] += 1
+                continue
             self.pending[call.id] = (call, s.idx)
             self.response(s, dict(type="function_call", id="fc_" + call.id, call_id=call.id,
                                   name=call.name, arguments=call.arguments_json, status="completed"))
@@ -395,7 +433,10 @@ class _Builder:
             return
         # Use passive, named outputs, never live system/developer messages.
         name = "error" if s.step_type == 17 else string(one(s.payload, 114), 3) or "system_message"
-        fields = dict(id="fco_" + ident, name=name, namespace=None, output=_output(s.text, media))
+        self.passive_output(s, "fco_" + ident, name, _output(s.text, media))
+
+    def passive_output(self, s: Step, ident: str, name: str, output: str | list):
+        fields = dict(id=ident, name=name, namespace=None, output=output)
         self.item(s, dict(type="FunctionCallOutput", **fields), dict(type="functionCallOutput", **fields))
         self.response(s, dict(type="function_call_output", **fields))
 
@@ -457,13 +498,23 @@ def map_conversation(conv: Conversation, steps: list[Step], *, cwd: str, assets:
     if not steps or len(steps) != conv.step_count or any(s.idx != i for i, s in enumerate(steps)):
         raise ValueError(f"Invalid source sequence for {conv.id}")
     builder = _Builder(conv, cwd, assets)
-    starts = [0] + [s.idx for s in steps[1:] if s.step_type == 14] + [len(steps)]
+    for s in steps:
+        if s.recovery:
+            builder.mapped.stats["cleared_steps"] += 1
+            builder.mapped.stats["cleared_" + s.recovery] += 1
+    kept = [s for s in steps if s.recovery != "skipped"]
+    if not kept:
+        raise ValueError(f"No readable history for {conv.id}")
+    # Turn boundaries use positions in the filtered list. IDs and step_map
+    # continue to use the original AGY indices, including after a gap.
+    starts = [0] + [i for i, s in enumerate(kept) if i and s.step_type == 14] + [len(kept)]
     for start, end in zip(starts, starts[1:]):
-        builder.add_turn(steps[start:end], end == len(steps))
+        builder.add_turn(kept[start:end], end == len(kept))
     mapped = builder.mapped
     if any(not value or not set(value).issubset(builder.ids) for value in mapped.step_map.values()):
         raise ValueError(f"Missing source step mapping for {conv.id}")
     mapped.stats["steps"] = len(steps)
+    mapped.stats["mapped_steps"] = len(kept)
     mapped.stats["turns"] = len(mapped.turns)
     mapped.stats["items"] = len(mapped.items)
     mapped.tokens = builder.usage["total_tokens"]
